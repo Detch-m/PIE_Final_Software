@@ -1,0 +1,31 @@
+# OmniVoice, including the ESP32 hands-free mode.
+#
+# Use Python 3.13 and run this from the OmniVoice folder:
+#     conda create -n voiceclones python=3.13
+#     conda activate voiceclones
+#     pip install -r requirements.txt
+#
+# Versions match the setup this was tested on: Windows 11, NVIDIA GPU, CUDA 12.8.
+# Model weights (several GB) download the first time you run it.
+
+# CUDA build of PyTorch. PyPI alone gives a CPU-only build on Windows.
+--extra-index-url https://download.pytorch.org/whl/cu128
+
+torch==2.8.0
+torchaudio==2.8.0
+
+transformers==5.17.0
+accelerate==1.15.0
+huggingface_hub==1.32.0
+
+gradio==6.28.0
+tensorboardX==2.6.5
+webdataset==1.0.2
+tqdm==4.70.1
+
+numpy==2.5.3
+scipy==1.18.1
+librosa==1.0.0
+soundfile==0.14.0
+pydub==0.25.1
+sounddevice==0.5.6
