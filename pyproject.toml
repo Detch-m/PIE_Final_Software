@@ -41,6 +41,7 @@ dependencies = [
     "numpy",
     "soundfile",
     "librosa",
+    "faster-whisper",
 ]
 
 [project.optional-dependencies]
