@@ -6,7 +6,13 @@
 #     pip install -r requirements.txt
 #
 # Versions match the setup this was tested on: Windows 11, NVIDIA GPU, CUDA 12.8.
-# Model weights (several GB) download the first time you run it.
+#
+# The models aren't pip packages. They download by themselves the first time
+# they're used (about 7.4 GB, no Hugging Face account needed). To get them
+# ahead of time, run these after the pip install:
+#     hf download k2-fsa/OmniVoice
+#     hf download openai/whisper-large-v3-turbo
+#     hf download facebook/nllb-200-distilled-600M
 
 # CUDA build of PyTorch. PyPI alone gives a CPU-only build on Windows.
 --extra-index-url https://download.pytorch.org/whl/cu128
@@ -29,3 +35,6 @@ librosa==1.0.0
 soundfile==0.14.0
 pydub==0.25.1
 sounddevice==0.5.6
+
+# install itself 
+-e .
