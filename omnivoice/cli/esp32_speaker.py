@@ -24,7 +24,7 @@ class Esp32Speaker:
 
     def __init__(self, ip: Optional[str] = None, port: int = ESP_SPEAKER_PORT,
                  esp_rate: int = 16000, chunk_ms: int = 20, lead_ms: int = 150,
-                 target_peak: float =0.97):
+                 target_peak: float =0.97, target_rms: float = 0.25):
         self.ip = ip
         self.port = port
         self.esp_rate = esp_rate        # must equal SAMPLE_RATE in the .ino
@@ -33,6 +33,7 @@ class Esp32Speaker:
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.next_t = 0.0
         self.target_peak = target_peak
+        self.target_rms = target_rms
 
     def _to_pcm(self, audio, src_rate):
         a = np.asarray(audio)
@@ -50,12 +51,18 @@ class Esp32Speaker:
         #     if peak > 1e-4:                      # don't amplify pure silence/noise
         #         a = a * (self.target_peak / peak)
                 # --- loudness boost with soft limiting ---
+        # if len(a):
+        #     peak = float(np.max(np.abs(a)))
+        #     if peak > 1e-4:
+        #         a = a / peak                     # peak = 1.0
+        #     gain = 20.0                           # try 2.0 to 5.0
+        #     a = np.tanh(a * gain) / np.tanh(gain)
+                # --- loudness: target RMS, then soft limit ---
         if len(a):
-            peak = float(np.max(np.abs(a)))
-            if peak > 1e-4:
-                a = a / peak                     # peak = 1.0
-            gain = 5.0                           # try 2.0 to 5.0
- 
+            rms = float(np.sqrt(np.mean(a ** 2)))
+            if rms > 1e-5:
+                a = a * (self.target_rms / rms)       # bring average level up
+            a = np.tanh(a * 1.5) / np.tanh(1.5)       # soft limiter, stays within +/-1
         a = np.concatenate([a, np.zeros(int(self.TAIL_SECONDS * self.esp_rate), np.float32)])
         return (np.clip(a, -1.0, 1.0) * 32767).astype("<i2")
 
