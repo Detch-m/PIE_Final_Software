@@ -58,7 +58,11 @@ const char *AP_PASS = "micstream123";          // at least 8 characters
 
 // Optional: laptop's IP address, e.g. "192.168.1.50". Leave "" to use
 // automatic discovery (recommended).
-const char *FIXED_PC_IP = "";
+
+  // RUN THE TERMINAL
+    // ipconfig
+    // Use the IPv4 Address 
+const char *FIXED_PC_IP = "192.168.32.53";
 
 // WiFi transmit power. At full power (19.5 dBm) this board's sends start
 // failing ~15 s into streaming and the laptop's HELLOs stop getting through;
