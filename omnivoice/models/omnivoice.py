@@ -896,7 +896,7 @@ class OmniVoice(PreTrainedModel):
             )
 
         if ref_rms is not None and ref_rms < 0.1:
-            generated_audio = generated_audio * ref_rms / 0.1
+            pass #generated_audio = generated_audio * ref_rms / 0.1
         elif ref_rms is None:
             peak = np.abs(generated_audio).max()
             if peak > 1e-6:

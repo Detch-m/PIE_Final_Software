@@ -7,7 +7,8 @@ resamples whatever the TTS produces (e.g. 24 kHz float32) to that rate and
 sends it in 20 ms UDP packets, paced in real time so the ESP32's buffer
 never overflows.
 """
-
+from scipy.signal import butter, sosfilt
+from scipy.ndimage import minimum_filter1d, uniform_filter1d
 import socket
 import time
 from math import gcd
@@ -34,7 +35,30 @@ class Esp32Speaker:
         self.next_t = 0.0
         self.target_peak = target_peak
         self.target_rms = target_rms
+        
+    def _loud_clean(self, a, target_rms=0.15, ceiling=0.90, max_gain=8.0,
+        hp_hz=80, hp_order=2):
+        sr = self.esp_rate
+        a = np.nan_to_num(a).astype(np.float32)
+        if len(a) == 0:
+            return a
 
+        # 1. high-pass filter (cut rumble the speaker can't reproduce)
+        if hp_hz:
+            sos = butter(hp_order, hp_hz, "highpass", fs=sr, output="sos")
+            a = sosfilt(sos, a).astype(np.float32)
+
+        # 2. RMS over speech only (ignore pauses), then apply capped gain
+        peak = float(np.max(np.abs(a)))
+        if peak < 1e-4:
+            return a
+        active = a[np.abs(a) > 0.05 * peak]
+        rms = float(np.sqrt(np.mean(active ** 2)))
+        gain = min(target_rms / rms, max_gain)
+        a = a * gain
+
+        # 3. soft clip
+        return (np.tanh(a / ceiling) * ceiling).astype(np.float32)
     def _to_pcm(self, audio, src_rate):
         a = np.asarray(audio)
         if a.ndim > 1:
@@ -46,10 +70,8 @@ class Esp32Speaker:
             g = gcd(int(src_rate), self.esp_rate)
             a = resample_poly(a, self.esp_rate // g, int(src_rate) // g).astype(np.float32)
         
-        # if self.target_peak and len(a):
-        #     peak = float(np.max(np.abs(a)))
-        #     if peak > 1e-4:                      # don't amplify pure silence/noise
-        #         a = a * (self.target_peak / peak)
+        if len(a):
+            a =a
                 # --- loudness boost with soft limiting ---
         # if len(a):
         #     peak = float(np.max(np.abs(a)))
@@ -58,11 +80,11 @@ class Esp32Speaker:
         #     gain = 20.0                           # try 2.0 to 5.0
         #     a = np.tanh(a * gain) / np.tanh(gain)
                 # --- loudness: target RMS, then soft limit ---
-        if len(a):
-            rms = float(np.sqrt(np.mean(a ** 2)))
-            if rms > 1e-5:
-                a = a * (self.target_rms / rms)       # bring average level up
-            a = np.tanh(a * 1.5) / np.tanh(1.5)       # soft limiter, stays within +/-1
+        # if len(a):
+        #     rms = float(np.sqrt(np.mean(a ** 2)))
+        #     if rms > 1e-5:
+        #         a = a * (self.target_rms / rms)       # bring average level up
+        #     a = np.tanh(a * 1.5) / np.tanh(1.5)       # soft limiter, stays within +/-1
         a = np.concatenate([a, np.zeros(int(self.TAIL_SECONDS * self.esp_rate), np.float32)])
         return (np.clip(a, -1.0, 1.0) * 32767).astype("<i2")
 
