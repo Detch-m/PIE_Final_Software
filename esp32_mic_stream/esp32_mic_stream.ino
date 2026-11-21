@@ -1,16 +1,17 @@
 /*
- * ESP32-WROOM-DA + INMP441  ->  WiFi (UDP)  ->  laptop
+ * ESP32-WROOM-DA + INMP441 (mic) + MAX98357A (speaker)  <->  WiFi (UDP)  <->  laptop
  *
- * Streams 16-bit mono PCM from an INMP441 I2S microphone to a laptop over UDP.
- * Run esp32_mic_receiver.py on the laptop to play it back live (and optionally
- * save a WAV file).
+ * MIC:     streams 16-bit mono PCM from an INMP441 to the laptop over UDP.
+ *          Run esp32_mic_receiver.py on the laptop to play/record it.
+ * SPEAKER: receives 16-bit mono PCM over UDP (port SPK_UDP_PORT) and plays it
+ *          through a MAX98357A I2S amp. Send to it with esp32_speaker_send.py.
  *
  * Requires: Arduino IDE with the "esp32 by Espressif Systems" core v3.x
  *           (uses the ESP-IDF 5 I2S driver, driver/i2s_std.h).
  * Board:    Tools > Board > esp32 > "ESP32-WROOM-DA Module"
  *
  * ---------------------------------------------------------------------------
- * WIRING  (note: WS moved from D25 to D26)
+ * WIRING
  *
  *   INMP441   ESP32
  *   SD        GPIO33  (D33)   serial data
@@ -20,9 +21,17 @@
  *   VDD       3.3V
  *   GND       GND
  *
- * Why not D25: on the ESP32-WROOM-DA, GPIO2 and GPIO25 drive the RF switch
- * that selects between the module's two PCB antennas. Using GPIO25 for I2S
- * would toggle the antenna switch 16,000 times a second and break WiFi.
+ *   MAX98357A ESP32
+ *   BCLK      GPIO27  (D27)   bit clock
+ *   LRC       GPIO14  (D14)   word select
+ *   DIN       GPIO22  (D22)   serial data
+ *   VIN       5V (or 3.3V)    5V is louder
+ *   GND       GND
+ *   SD, GAIN  leave unconnected
+ *
+ * Why not D25 / D2: on the ESP32-WROOM-DA, GPIO2 and GPIO25 drive the RF switch
+ * that selects between the module's two PCB antennas. Using either for I2S
+ * would break WiFi. The speaker pins above avoid them.
  * ---------------------------------------------------------------------------
  *
  * How the laptop is found (no IP address to type in):
@@ -33,6 +42,9 @@
  *      the ESP32 goes back to beaconing.
  *   If your network blocks broadcasts, set FIXED_PC_IP below instead.
  *
+ * The speaker needs no discovery: the laptop sends audio to the ESP32's IP
+ * (printed on the serial monitor at boot) on port SPK_UDP_PORT.
+ *
  * Debug CSV capture: send "c" over the serial port (or run
  * esp32_csv_capture.py on the laptop) and the ESP32 records CSV_CAPTURE_MS of
  * audio while it keeps streaming, then prints it as CSV: the raw 32-bit I2S
@@ -41,7 +53,11 @@
 
 #include <WiFi.h>
 #include <WiFiUdp.h>
-#include "driver/i2s_std.h"
+#include "driver/i2s_std.h"   // mic
+#include <ESP_I2S.h>             // speaker (same library as the Arduino I2S tone example)
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/stream_buffer.h"
 
 // ============================ USER SETTINGS ================================
 
@@ -62,7 +78,7 @@ const char *AP_PASS = "micstream123";          // at least 8 characters
   // RUN THE TERMINAL
     // ipconfig
     // Use the IPv4 Address 
-const char *FIXED_PC_IP = "192.168.32.53";
+const char *FIXED_PC_IP = "192.168.32.121";
 
 // WiFi transmit power. At full power (19.5 dBm) this board's sends start
 // failing ~15 s into streaming and the laptop's HELLOs stop getting through;
@@ -70,13 +86,20 @@ const char *FIXED_PC_IP = "192.168.32.53";
 // the signal is too weak where the board sits.
 #define WIFI_TX_POWER WIFI_POWER_11dBm
 
-// --- Pins ---
+// --- Mic pins ---
 #define I2S_SCK_PIN 32
 #define I2S_WS_PIN 26
 #define I2S_SD_PIN 33
 
+// --- Speaker pins (MAX98357A) ---
+#define SPK_BCLK_PIN 27
+#define SPK_LRC_PIN 14
+#define SPK_DIN_PIN 22
+
 // --- Audio ---
-#define SAMPLE_RATE 16000        // Hz. 8000-48000 all work; 16000 is plenty for voice
+#define SAMPLE_RATE 16000        // Hz. 8000-48000 all work; 16000 is plenty for voice.
+                                 // Used for BOTH the mic and the speaker; the laptop
+                                 // sender must be told the same rate (esp_rate)
 #define SAMPLES_PER_PACKET 64    // 64 @ 16 kHz = 4 ms of audio per UDP packet (250 packets/s).
                                  // Smaller = less delay; each packet waits until it's full
 #define MIC_GAIN 16.0f           // digital gain. Raise if too quiet, lower if it clips
@@ -86,9 +109,27 @@ const char *FIXED_PC_IP = "192.168.32.53";
 // I2S_STD_SLOT_RIGHT.
 #define MIC_SLOT I2S_STD_SLOT_LEFT
 
+// --- Speaker settings ---
+#define SPK_GAIN 1.0f            // software volume for playback. Raise carefully, it clips
+#define SPK_PREBUFFER_MS 80      // audio queued before playback starts (lower = less delay,
+                                 // higher = fewer dropouts)
+#define SPK_BUFFER_BYTES (16 * 1024)   // ~0.5 s of 16 kHz audio
+
+// While the speaker is playing, send silence instead of mic audio so the mic
+// doesn't hear the speaker and feed it back into the translator. Set to 0 if
+// you want the mic always live (e.g. with headphones instead of a speaker).
+#define MUTE_MIC_WHILE_SPEAKING 1
+#define MIC_MUTE_HOLD_MS 400     // keep muting this long after playback ends (room echo)
+
+// Play a 1 second 440 Hz tone from the ESP32 itself right after boot. No WiFi
+// involved, so it tells you whether the amp, wiring and speaker work. Set to 0
+// once the speaker is confirmed.
+#define SPK_BOOT_BEEP 1
+
 // --- UDP ports ---
 #define ESP_PORT 5006            // ESP32 listens here for HELLO
 #define PC_PORT 5005             // laptop listens here for audio + beacons
+#define SPK_UDP_PORT 5007        // ESP32 listens here for audio to play
 
 #define CLIENT_TIMEOUT_MS 5000
 
@@ -107,10 +148,18 @@ struct __attribute__((packed)) AudioPacket {
   int16_t samples[SAMPLES_PER_PACKET];
 };
 
-static i2s_chan_handle_t rxHandle = nullptr;
+static i2s_chan_handle_t rxHandle = nullptr;   // mic (I2S port 0)
+static I2SClass spkI2S;                        // speaker (takes the free I2S port)
+static bool spkOk = false;
 static int32_t rawBuf[SAMPLES_PER_PACKET];
 static AudioPacket pkt;
 static WiFiUDP udp;
+static WiFiUDP spkUdp;
+
+static StreamBufferHandle_t spkBuf = nullptr;
+static uint8_t spkPkt[1500];
+static volatile uint32_t lastSpeakingMs = 0;   // last time real audio went to the speaker
+static volatile uint32_t spkUnderruns = 0;
 
 static IPAddress targetIP;
 static uint16_t targetPort = PC_PORT;
@@ -167,6 +216,82 @@ static void setupI2S() {
 
   ESP_ERROR_CHECK(i2s_channel_init_std_mode(rxHandle, &stdCfg));
   ESP_ERROR_CHECK(i2s_channel_enable(rxHandle));
+}
+
+static void speakerTask(void *);
+
+static void playBootBeep() {
+  // Same 440 Hz square wave as the Arduino "I2S simple tone" example
+  int16_t st[512];
+  const int half = SAMPLE_RATE / 440 / 2;
+  int16_t sample = 15000;
+  int count = 0;
+  for (int done = 0; done < SAMPLE_RATE; done += 256) {
+    for (int i = 0; i < 256; i++) {
+      if (count % half == 0) sample = -sample;
+      count++;
+      st[2 * i] = st[2 * i + 1] = sample;
+    }
+    spkI2S.write((uint8_t *)st, sizeof(st));
+  }
+}
+
+// Speaker: uses ESP_I2S, which takes whichever I2S port the mic isn't using.
+// setupI2S() (the mic) must run first.
+static void setupSpeakerI2S() {
+  spkBuf = xStreamBufferCreate(SPK_BUFFER_BYTES, 1);
+
+  spkI2S.setPins(SPK_BCLK_PIN, SPK_LRC_PIN, SPK_DIN_PIN);
+  // MAX98357A: standard I2S, 16-bit stereo (we send the same sample on both slots)
+  if (!spkI2S.begin(I2S_MODE_STD, SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO)) {
+    Serial.println("Speaker I2S failed to start! The speaker is disabled.");
+    return;
+  }
+  spkOk = true;
+
+#if SPK_BOOT_BEEP
+  Serial.println("Speaker test: playing a 1 s tone (no WiFi involved)");
+  playBootBeep();
+#endif
+
+  xTaskCreatePinnedToCore(speakerTask, "speaker", 4096, nullptr, 5, nullptr, 1);
+}
+
+// Pulls received audio out of the stream buffer and feeds the speaker. When
+// there is no audio it writes silence; the blocking write paces the loop.
+static void speakerTask(void *) {
+  const size_t prebuffer = (size_t)SAMPLE_RATE * 2 * SPK_PREBUFFER_MS / 1000;
+  int16_t mono[256];
+  int16_t stereo[512];
+  bool playing = false;
+
+  for (;;) {
+    if (!playing && xStreamBufferBytesAvailable(spkBuf) >= prebuffer) playing = true;
+
+    int samples = 0;
+    if (playing) {
+      size_t n = xStreamBufferReceive(spkBuf, mono, sizeof(mono), 0);
+      samples = n / 2;
+      if (samples == 0) {          // ran dry: go quiet and re-buffer
+        playing = false;
+        spkUnderruns++;
+      }
+    }
+
+    if (samples == 0) {
+      memset(stereo, 0, sizeof(stereo));
+      samples = 256;
+    } else {
+      lastSpeakingMs = millis();
+      for (int i = 0; i < samples; i++) {
+        float v = mono[i] * SPK_GAIN;
+        if (v > 32767.0f) v = 32767.0f;
+        if (v < -32768.0f) v = -32768.0f;
+        stereo[2 * i] = stereo[2 * i + 1] = (int16_t)v;
+      }
+    }
+    spkI2S.write((uint8_t *)stereo, samples * 4);
+  }
 }
 
 static void setupWiFi() {
@@ -241,6 +366,15 @@ static void checkIncoming() {
   }
 }
 
+// Audio for the speaker: raw little-endian int16 mono at SAMPLE_RATE
+static void checkSpeakerUdp() {
+  while (spkUdp.parsePacket() > 0) {
+    int n = spkUdp.read(spkPkt, sizeof(spkPkt));
+    n &= ~1;                       // whole samples only
+    if (n > 0) xStreamBufferSend(spkBuf, spkPkt, n, 0);   // dropped if the buffer is full
+  }
+}
+
 static void sendBeaconIfNeeded() {
   if (haveTarget) return;
   if (millis() - lastBeaconMs < 1000) return;
@@ -278,6 +412,13 @@ static void captureBlock() {
   }
   pkt.numSamples = (uint16_t)n;
 
+#if MUTE_MIC_WHILE_SPEAKING
+  // Send silence (not nothing, so packet timing stays right) while the speaker talks
+  if (lastSpeakingMs != 0 && millis() - lastSpeakingMs < MIC_MUTE_HOLD_MS) {
+    memset(pkt.samples, 0, n * sizeof(int16_t));
+  }
+#endif
+
   if (csvCapturing) {
     size_t room = CSV_CAPTURE_SAMPLES - csvCount;
     size_t take = n < room ? n : room;
@@ -291,10 +432,12 @@ static void printStats() {
   uint32_t now = millis();
   if (now - statLastMs < 2000) return;
   float db = statPeak > 0 ? 20.0f * log10f(statPeak / 32768.0f) : -INFINITY;
-  Serial.printf("[%s] peak %6.1f dBFS | sent %lu pkts (%lu failed) | RSSI %d dBm | heap %lu (min %lu)\n",
+  Serial.printf("[%s] peak %6.1f dBFS | sent %lu pkts (%lu failed) | RSSI %d dBm | spk buf %u ms, underruns %lu | heap %lu (min %lu)\n",
                 haveTarget ? "streaming" : "waiting  ", db,
                 (unsigned long)statPackets, (unsigned long)statSendFails,
                 WiFi.getMode() == WIFI_AP ? 0 : WiFi.RSSI(),
+                (unsigned)(xStreamBufferBytesAvailable(spkBuf) * 1000 / (SAMPLE_RATE * 2)),
+                (unsigned long)spkUnderruns,
                 (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMinFreeHeap());
   statPeak = 0;
   statPackets = 0;
@@ -356,10 +499,18 @@ static void dumpCsvIfDone() {
 void setup() {
   Serial.begin(115200);
   delay(300);
-  Serial.println("\nESP32 INMP441 UDP mic streamer");
+  Serial.println("\nESP32 INMP441 UDP mic streamer + I2S speaker");
 
   setupWiFi();
   udp.begin(ESP_PORT);
+  spkUdp.begin(SPK_UDP_PORT);
+  Serial.printf("Speaker: send 16-bit mono %d Hz PCM to %s:%u\n", SAMPLE_RATE,
+#if USE_AP_MODE
+                WiFi.softAPIP().toString().c_str(),
+#else
+                WiFi.localIP().toString().c_str(),
+#endif
+                SPK_UDP_PORT);
 
   if (strlen(FIXED_PC_IP) > 0 && targetIP.fromString(FIXED_PC_IP)) {
     fixedTarget = true;
@@ -369,6 +520,7 @@ void setup() {
   }
 
   setupI2S();
+  setupSpeakerI2S();
 
   // INMP441 needs a moment after the clock starts; discard ~300 ms
   for (int i = 0; i < (SAMPLE_RATE * 3 / 10) / SAMPLES_PER_PACKET; i++) captureBlock();
@@ -380,9 +532,10 @@ void setup() {
 }
 
 void loop() {
-  captureBlock();        // blocks until 16 ms of audio is ready; paces the loop
+  captureBlock();        // blocks until one packet of audio is ready; paces the loop
 
   checkIncoming();
+  checkSpeakerUdp();
   checkSerial();
   sendBeaconIfNeeded();
 
