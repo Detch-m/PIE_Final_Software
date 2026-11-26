@@ -107,4 +107,4 @@ ignore = ["F401", "E402", "F403", "F841", "E741"]
 include = ["omnivoice"]
 
 [tool.hatch.build.targets.wheel]
-packages = ["omnivoic
+packages = ["omnivoice"]
