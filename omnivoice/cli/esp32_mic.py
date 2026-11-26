@@ -33,6 +33,13 @@ import threading
 import time
 from collections import deque
 from typing import Callable, Optional
+import torch
+import torch.nn.functional as F
+import torchaudio
+
+from speechbrain.inference.speaker import EncoderClassifier
+from scipy.signal import resample_poly
+from math import gcd
 
 import numpy as np
 from scipy.signal import butter, sosfilt, sosfilt_zi
@@ -175,6 +182,101 @@ class Esp32Mic(threading.Thread):
             self.on_audio(samples, rate)
 
 
+class SpeakerRecognizer:
+    """Identifies speakers using SpeechBrain ECAPA-TDNN embeddings."""
+
+    TARGET_RATE = 16000
+
+    def __init__(self, enrollment_files, threshold=0.25):
+        self.threshold = threshold
+
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+
+        self.classifier = EncoderClassifier.from_hparams(
+            source="speechbrain/spkrec-ecapa-voxceleb",
+            run_opts={"device": self.device}
+        )
+
+        self.enrolled_speakers = {}
+
+        # Enroll each known speaker
+        for name, audio_path in enrollment_files.items():
+            embedding = self.get_embedding_from_file(audio_path)
+            self.enrolled_speakers[name] = embedding
+
+    def preprocess(self, samples, sample_rate):
+        """Convert microphone audio into 16 kHz mono audio."""
+
+        samples = np.asarray(samples, dtype=np.float32)
+
+        if samples.ndim > 1:
+            samples = samples.mean(axis=0)
+
+        # Resample to the model's expected 16 kHz
+        if sample_rate != self.TARGET_RATE:
+            divisor = gcd(sample_rate, self.TARGET_RATE)
+            samples = resample_poly(
+                samples,
+                self.TARGET_RATE // divisor,
+                sample_rate // divisor
+            ).astype(np.float32)
+
+        return torch.from_numpy(samples).unsqueeze(0).to(self.device)
+
+    def get_embedding(self, samples, sample_rate):
+        """Generate a normalized speaker embedding."""
+
+        signal = self.preprocess(samples, sample_rate)
+
+        with torch.inference_mode():
+            embedding = self.classifier.encode_batch(signal)
+
+            # Shape: [1, 1, 192] -> [192]
+            embedding = embedding.squeeze()
+
+            embedding = F.normalize(embedding, p=2, dim=0)
+
+        return embedding
+
+    def get_embedding_from_file(self, audio_path):
+        signal, sample_rate = torchaudio.load(audio_path)
+
+        # Convert stereo to mono
+        if signal.shape[0] > 1:
+            signal = signal.mean(dim=0, keepdim=True)
+
+        return self.get_embedding(
+            signal.squeeze(0).cpu().numpy(),
+            sample_rate
+        )
+
+    def identify(self, samples, sample_rate):
+        """Identify the speaker in a microphone utterance."""
+
+        test_embedding = self.get_embedding(samples, sample_rate)
+
+        best_match = None
+        highest_score = -1.0
+        scores = {}
+
+        for name, enrolled_embedding in self.enrolled_speakers.items():
+
+            score = torch.dot(
+                test_embedding,
+                enrolled_embedding
+            ).item()
+
+            scores[name] = score
+
+            if score > highest_score:
+                highest_score = score
+                best_match = name
+
+        if highest_score >= self.threshold:
+            return best_match, highest_score, scores
+
+        return "Unknown", highest_score, scores
+
 class UtteranceDetector:
     """Cuts a continuous mic stream into utterances by loudness.
 
@@ -202,6 +304,12 @@ class UtteranceDetector:
         self._floor_hist = deque(maxlen=self._blocks(FLOOR_SECONDS))
         self._preroll = deque(maxlen=self._blocks(PREROLL_SECONDS))
         self._segment = None
+        speaker_recognizer = SpeakerRecognizer(
+        enrollment_files={
+            "Luke": "luke_enroll.wav",
+        },
+        threshold=0.25
+        )
 
     def _blocks(self, seconds):
         return max(1, int(round(seconds / BLOCK_SECONDS)))
@@ -252,4 +360,10 @@ class UtteranceDetector:
                 self.last_over_room_db = float(np.percentile(seg["levels"], 90)) - self.floor_db
                 # drop most of the trailing quiet; it only invites hallucinations
                 keep = len(seg["blocks"]) - max(0, seg["quiet"] - self._blocks(TAIL_SECONDS))
-                self.on_utterance(np.concatenate(seg["blocks"][:keep]), time.monotonic())
+                #self.on_utterance(np.concatenate(seg["blocks"][:keep]), time.monotonic())
+                audio = np.concatenate(seg["blocks"][:keep])
+                timestamp = time.monotonic()
+
+                speaker, score = self.speaker_recognizer.identify_speaker(audio)
+
+                self.on_utterance(audio, timestamp, speaker, score)

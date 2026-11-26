@@ -430,12 +430,17 @@ class HandsFree:
     _MAX_QUEUED = 2
 
     def __init__(self, engine: Engine, translator: Translator, config: dict,
-                 esp_ip: Optional[str] = None, speaker=None):
-        import sounddevice as sd
-
+                 esp_ip: Optional[str] = None, speaker=None, esp_speaker=None):
         from omnivoice.cli.esp32_mic import Esp32Mic
 
-        self.sd = sd
+        # esp_speaker: an Esp32Speaker -> play on the ESP32's I2S speaker;
+        # None -> play on this laptop's speakers with sounddevice
+        self.esp_speaker = esp_speaker
+        self.sd = None
+        if esp_speaker is None:
+            import sounddevice as sd
+
+            self.sd = sd
         self.speaker = speaker
         self.engine = engine
         self.translator = translator
@@ -512,8 +517,7 @@ class HandsFree:
                     continue
                 self.state = "playing"
                 self.playing = True
-                self.sd.play(audio, self.engine.model.sampling_rate, device=self.speaker)
-                self.sd.wait()
+                self._play(audio, self.engine.model.sampling_rate)
                 time.sleep(self._PLAYBACK_TAIL_SECONDS)
             except Exception as e:
                 logging.exception("hands-free turn failed")
@@ -523,6 +527,18 @@ class HandsFree:
                 self.playing = False
                 if self.state in ("translating", "playing"):
                     self.state = "listening" if self.enabled else "off"
+
+    def _play(self, audio, rate):
+        if self.esp_speaker is None:
+            self.sd.play(audio, rate, device=self.speaker)
+            self.sd.wait()
+            return
+        # The speaker lives on the same ESP32 as the mic, so use the address
+        # the mic stream was found at, unless one was given explicitly
+        if not self.esp_speaker.ip and self.mic.esp_addr:
+            self.esp_speaker.ip = self.mic.esp_addr[0]
+        self.esp_speaker.play(audio, rate)
+        self.esp_speaker.wait()
 
     def status_md(self) -> str:
         m = self.mic.status()
@@ -1301,6 +1317,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--speaker-device", default=None,
                         help="With --esp32: output device name or number for hands-free"
                         " playback (default: the system default).")
+    parser.add_argument("--esp32-speaker", action="store_true", default=False,
+                        help="With --esp32: play translations on the ESP32's I2S speaker"
+                        " (esp32_mic_stream.ino, UDP 5007) instead of this laptop's speakers.")
+    parser.add_argument("--esp32-speaker-ip", default=None,
+                        help="With --esp32-speaker: the ESP32's IP (default: the address its"
+                        " mic stream comes from).")
+    parser.add_argument("--esp32-speaker-rate", type=int, default=16000,
+                        help="With --esp32-speaker: the ESP32's SAMPLE_RATE (default 16000).")
     parser.add_argument("--prewarm-english-seconds", type=float, default=None,
                         help="With --translate: record English output lengths up to this"
                         " many seconds at startup (default: same as --prewarm-seconds).")
@@ -1397,11 +1421,17 @@ def main(argv=None) -> int:
         speaker = args.speaker_device
         if speaker is not None and speaker.isdigit():
             speaker = int(speaker)
+        esp_speaker = None
+        if args.esp32_speaker:
+            from omnivoice.cli.esp32_speaker import Esp32Speaker
+
+            esp_speaker = Esp32Speaker(ip=args.esp32_speaker_ip or args.esp32_ip,
+                                       esp_rate=args.esp32_speaker_rate)
         hands_free = HandsFree(
             engine, translator,
             dict(direction=args.translate_direction, ref_audio=args.ref_audio,
                  ref_text=ref_text, num_step=args.num_step, guidance=2.0, speed=1.0),
-            esp_ip=args.esp32_ip, speaker=speaker,
+            esp_ip=args.esp32_ip, speaker=speaker, esp_speaker=esp_speaker,
         )
         logging.info("Hands-free: listening for the ESP32 mic on UDP 5005")
 
