@@ -319,11 +319,14 @@ class HandsFree:
     _MAX_QUEUED = 2
 
     def __init__(self, engine: Engine, translator: Translator, config: dict,
-                 esp_ip: Optional[str] = None, speaker=None, esp_speaker=None):
+                 esp_ip: Optional[str] = None, speaker=None, esp_speaker=None,
+                 speaker_recognizer=None, only_speaker=None):
         from omnivoice.cli.esp32_mic import Esp32Mic
 
         # esp_speaker: an Esp32Speaker -> play on the ESP32's I2S speaker;
         # None -> play on this laptop's speakers with sounddevice
+        self.speaker_recognizer = speaker_recognizer
+        self.only_speaker = only_speaker
         self.esp_speaker = esp_speaker
         self.sd = None
         if esp_speaker is None:
@@ -381,7 +384,15 @@ class HandsFree:
             cfg = dict(self.config)
             d = _TR_DIRECTIONS[cfg["direction"]]
             try:
-                self.state = "translating"
+                who, score = None, None
+                if self.speaker_recognizer is not None:
+                    who, score, scores = self.speaker_recognizer.identify(wav, rate)
+                    logging.info("speaker: %s (%.2f) %s", who, score,
+                                 {k: round(v, 2) for k, v in scores.items()})
+                    if self.only_speaker and who != self.only_speaker:
+                        continue
+                self.state = "translating"            
+
                 source, target, t_asr, t_mt = self.translator(wav, rate, cfg["direction"])
                 if not target:
                     continue
@@ -1195,6 +1206,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--prewarm-english-seconds", type=float, default=None,
                         help="With --translate: record English output lengths up to this"
                         " many seconds at startup (default: same as --prewarm-seconds).")
+    parser.add_argument("--enroll", nargs="+", default=None, metavar="NAME=FILE",
+                    help="With --esp32: enrolled speakers, e.g. Luke=luke_enroll.wav")
+    parser.add_argument("--only-speaker", default=None,
+                        help="With --enroll: translate only this enrolled speaker.")
+    parser.add_argument("--speaker-threshold", type=float, default=0.45)
     return parser
 
 
@@ -1285,11 +1301,17 @@ def main(argv=None) -> int:
 
             esp_speaker = Esp32Speaker(ip=args.esp32_speaker_ip or args.esp32_ip,
                                        esp_rate=args.esp32_speaker_rate)
+        recognizer = None
+        if args.enroll:
+            from omnivoice.cli.esp32_mic import SpeakerRecognizer
+            files = dict(item.split("=", 1) for item in args.enroll)
+            recognizer = SpeakerRecognizer(files, threshold=args.speaker_threshold)
         hands_free = HandsFree(
             engine, translator,
             dict(direction=args.translate_direction, ref_audio=args.ref_audio,
                  ref_text=ref_text, num_step=args.num_step, guidance=2.0, speed=1.0),
             esp_ip=args.esp32_ip, speaker=speaker, esp_speaker=esp_speaker,
+            speaker_recognizer=recognizer, only_speaker=args.only_speaker,
         )
         logging.info("Hands-free: listening for the ESP32 mic on UDP 5005")
 

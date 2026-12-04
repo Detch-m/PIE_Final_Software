@@ -1,60 +1,55 @@
 /*
- * ESP32-WROOM-DA + INMP441 (mic) + MAX98357A (speaker)  <->  WiFi (UDP)  <->  laptop
+ * XIAO ESP32S3 + INMP441 (mic) + Adafruit TLV320DAC3100 (speaker)
+ *      <->  WiFi (UDP)  <->  laptop
  *
  * MIC:     streams 16-bit mono PCM from an INMP441 to the laptop over UDP.
- *          Run esp32_mic_receiver.py on the laptop to play/record it.
  * SPEAKER: receives 16-bit mono PCM over UDP (port SPK_UDP_PORT) and plays it
- *          through a MAX98357A I2S amp. Send to it with esp32_speaker_send.py.
+ *          through the TLV320DAC3100's class-D speaker amplifier.
  *
- * Requires: Arduino IDE with the "esp32 by Espressif Systems" core v3.x
- *           (uses the ESP-IDF 5 I2S driver, driver/i2s_std.h).
- * Board:    Tools > Board > esp32 > "ESP32-WROOM-DA Module"
+ * The mic and the DAC SHARE one I2S bus (same BCLK and WS), so this uses one
+ * full-duplex I2S port: TX -> DAC, RX <- mic. The ESP32 is the I2S master.
+ * The DAC has no MCLK; it makes its clock from BCLK with its internal PLL, so
+ * it must be configured over I2C after the I2S clocks are running.
+ *
+ * Board:    Tools > Board > esp32 > "XIAO_ESP32S3"
+ *           Tools > USB CDC On Boot > "Enabled"  (otherwise Serial uses
+ *           GPIO43/44 and collides with the mic data pin on GPIO44)
+ * Core:     "esp32 by Espressif Systems" v3.x (ESP-IDF 5 I2S driver)
  *
  * ---------------------------------------------------------------------------
- * WIRING
+ * WIRING (from the schematic)
  *
- *   INMP441   ESP32
- *   SD        GPIO33  (D33)   serial data
- *   SCK       GPIO32  (D32)   bit clock
- *   WS        GPIO26  (D26)   word select   <-- NOT D25 on a WROOM-DA module
- *   L/R       GND             left channel
- *   VDD       3.3V
- *   GND       GND
+ *   XIAO ESP32S3        INMP441         TLV320DAC3100 breakout
+ *   D8  GPIO7  BITCLK   SCK             BCK
+ *   D9  GPIO8  WRDSLCT  WS              WSEL
+ *   D10 GPIO9  DIGAUDOUT                DIN
+ *   D7  GPIO44 MICIN    SD
+ *   D4  GPIO5  COM1                     SDA
+ *   D5  GPIO6  COM2                     SCL
+ *   D0  GPIO1  RST                      RST
+ *   3V3                 VDD
+ *   GND                 GND, L/R        GND
+ *   5V (PowerBoost)                     VIN
  *
- *   MAX98357A ESP32
- *   BCLK      GPIO27  (D27)   bit clock
- *   LRC       GPIO14  (D14)   word select
- *   DIN       GPIO22  (D22)   serial data
- *   VIN       5V (or 3.3V)    5V is louder
- *   GND       GND
- *   SD, GAIN  leave unconnected
- *
- * Why not D25 / D2: on the ESP32-WROOM-DA, GPIO2 and GPIO25 drive the RF switch
- * that selects between the module's two PCB antennas. Using either for I2S
- * would break WiFi. The speaker pins above avoid them.
+ *   DAC3100 MCLK, IO, HPL, HPR, AIN1, AIN2, MIC, BIAS: not connected.
+ *   Speaker across SPK+ / SPK- (do not connect either side to ground).
  * ---------------------------------------------------------------------------
  *
- * How the laptop is found (no IP address to type in):
- *   1. ESP32 broadcasts a small "ESP32MIC" beacon once a second.
- *   2. The laptop script hears it and replies "HELLO".
- *   3. ESP32 streams audio to whoever said HELLO, as long as HELLOs keep
- *      arriving (the script sends one every second). If they stop for 5 s,
- *      the ESP32 goes back to beaconing.
- *   If your network blocks broadcasts, set FIXED_PC_IP below instead.
+ * How the laptop is found: see FIXED_PC_IP below. With it set, the ESP32
+ * streams the mic to that address. With "", it broadcasts an "ESP32MIC" beacon
+ * and the laptop replies "HELLO".
  *
  * The speaker needs no discovery: the laptop sends audio to the ESP32's IP
  * (printed on the serial monitor at boot) on port SPK_UDP_PORT.
  *
- * Debug CSV capture: send "c" over the serial port (or run
- * esp32_csv_capture.py on the laptop) and the ESP32 records CSV_CAPTURE_MS of
- * audio while it keeps streaming, then prints it as CSV: the raw 32-bit I2S
- * word, the 24-bit mic value, and the 16-bit sample that was sent.
+ * Debug CSV capture: send "c" over the serial port and the ESP32 records
+ * CSV_CAPTURE_MS of mic audio and prints it as CSV.
  */
 
 #include <WiFi.h>
 #include <WiFiUdp.h>
-#include "driver/i2s_std.h"   // mic
-#include <ESP_I2S.h>             // speaker (same library as the Arduino I2S tone example)
+#include <Wire.h>
+#include "driver/i2s_std.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/stream_buffer.h"
@@ -72,58 +67,60 @@ const char *WIFI_PASS = "Design&Build&Test@Olin#2026";
 const char *AP_SSID = "ESP32-Mic";             // used when USE_AP_MODE == 1
 const char *AP_PASS = "micstream123";          // at least 8 characters
 
-// Optional: laptop's IP address, e.g. "192.168.1.50". Leave "" to use
-// automatic discovery (recommended).
+// Laptop's IPv4 address (run "ipconfig"). Leave "" to use automatic discovery.
+const char *FIXED_PC_IP = "192.168.35.237 ";
 
-  // RUN THE TERMINAL
-    // ipconfig
-    // Use the IPv4 Address 
-const char *FIXED_PC_IP = "192.168.32.121";
-
-// WiFi transmit power. At full power (19.5 dBm) this board's sends start
-// failing ~15 s into streaming and the laptop's HELLOs stop getting through;
-// 11 dBm streams cleanly. Raise it (WIFI_POWER_13dBm, _15dBm, ...) only if
-// the signal is too weak where the board sits.
+// WiFi transmit power. 11 dBm streamed cleanly on the old board; raise it
+// (WIFI_POWER_13dBm, _15dBm, ...) only if the signal is too weak.
 #define WIFI_TX_POWER WIFI_POWER_11dBm
 
-// --- Mic pins ---
-#define I2S_SCK_PIN 32
-#define I2S_WS_PIN 26
-#define I2S_SD_PIN 33
+// --- Shared I2S bus (mic + DAC) ---
+#define I2S_BCLK_PIN 7     // D8  -> INMP441 SCK, DAC BCK
+#define I2S_WS_PIN 8       // D9  -> INMP441 WS,  DAC WSEL
+#define I2S_DOUT_PIN 9     // D10 -> DAC DIN
+#define I2S_DIN_PIN 44     // D7  <- INMP441 SD
 
-// --- Speaker pins (MAX98357A) ---
-#define SPK_BCLK_PIN 27
-#define SPK_LRC_PIN 14
-#define SPK_DIN_PIN 22
+// --- DAC control (I2C) ---
+#define CODEC_SDA_PIN 5    // D4
+#define CODEC_SCL_PIN 6    // D5
+#define CODEC_RST_PIN 1    // D0
+#define CODEC_ADDR 0x18
 
 // --- Audio ---
-#define SAMPLE_RATE 16000        // Hz. 8000-48000 all work; 16000 is plenty for voice.
-                                 // Used for BOTH the mic and the speaker; the laptop
-                                 // sender must be told the same rate (esp_rate)
-#define SAMPLES_PER_PACKET 64    // 64 @ 16 kHz = 4 ms of audio per UDP packet (250 packets/s).
-                                 // Smaller = less delay; each packet waits until it's full
-#define MIC_GAIN 16.0f           // digital gain. Raise if too quiet, lower if it clips
+// The DAC's PLL numbers in codecInit() are worked out for 16000 Hz only.
+#define SAMPLE_RATE 16000
+#define SAMPLES_PER_PACKET 64    // 64 @ 16 kHz = 4 ms of audio per UDP packet
+#define MIC_GAIN 8.0f            // digital mic gain. 16 was clipping; raise only if too quiet
 
-// The INMP441 with L/R tied to GND transmits in the LEFT slot. If the serial
-// monitor shows a level stuck at 0 (or -inf dB), change this to
-// I2S_STD_SLOT_RIGHT.
-#define MIC_SLOT I2S_STD_SLOT_LEFT
+// INMP441 with L/R tied to GND sends in the LEFT slot (0). If the level stays
+// at 0 / -inf dB on the serial monitor, change this to 1 (right slot).
+#define MIC_SLOT_OFFSET 0
 
-// --- Speaker settings ---
-#define SPK_GAIN 1.0f            // software volume for playback. Raise carefully, it clips
-#define SPK_PREBUFFER_MS 80      // audio queued before playback starts (lower = less delay,
-                                 // higher = fewer dropouts)
+// --- Speaker / DAC loudness ---
+// Class-D output stage gain: 6, 12, 18 or 24 dB. This is analog gain, so it
+// adds loudness without clipping the digital audio. Start at 18.
+#define CLASSD_GAIN_DB 18
+// DAC digital volume in dB, -63 .. +24. Digital gain clips like any digital
+// gain; keep at 0 unless the audio you send is quiet.
+#define DAC_DIG_VOL_DB 0
+// 1 = enable the DAC's built-in dynamic range compressor (like a limiter).
+#define DRC_ENABLE 0
+#define DRC_ATTACK_DECAY 0xB6    // TI example value; high nibble = attack, low = decay
+// Software volume applied before the DAC (clips hard above full scale).
+#define SPK_GAIN 1.0f
+#define SPK_PREBUFFER_MS 80      // audio queued before playback starts
 #define SPK_BUFFER_BYTES (16 * 1024)   // ~0.5 s of 16 kHz audio
 
-// While the speaker is playing, send silence instead of mic audio so the mic
-// doesn't hear the speaker and feed it back into the translator. Set to 0 if
-// you want the mic always live (e.g. with headphones instead of a speaker).
-#define MUTE_MIC_WHILE_SPEAKING 1
-#define MIC_MUTE_HOLD_MS 400     // keep muting this long after playback ends (room echo)
+// I2S DMA depth. Same for mic and speaker (one call creates both). Bigger =
+// survives WiFi stalls, smaller = less speaker delay.
+#define I2S_DMA_MS 64
 
-// Play a 1 second 440 Hz tone from the ESP32 itself right after boot. No WiFi
-// involved, so it tells you whether the amp, wiring and speaker work. Set to 0
-// once the speaker is confirmed.
+// While the speaker is playing, send silence instead of mic audio so the mic
+// doesn't hear the speaker. Set to 0 to keep the mic always live.
+#define MUTE_MIC_WHILE_SPEAKING 1
+#define MIC_MUTE_HOLD_MS 400
+
+// Play a 1 s 440 Hz tone after boot to prove the DAC, amp and speaker work.
 #define SPK_BOOT_BEEP 1
 
 // --- UDP ports ---
@@ -134,31 +131,32 @@ const char *FIXED_PC_IP = "192.168.32.121";
 #define CLIENT_TIMEOUT_MS 5000
 
 // --- Debug CSV capture ---
-// Audio recorded per "c" command. Printing it pauses streaming: about 40 s
-// per second of audio at 115200 baud.
 #define CSV_CAPTURE_MS 1000
 
 // ===========================================================================
 
+static_assert(SAMPLE_RATE == 16000,
+              "codecInit() PLL/divider values are for 16 kHz only; recompute them for other rates");
+
 struct __attribute__((packed)) AudioPacket {
   char magic[4];            // "AUD0"
   uint32_t seq;             // packet counter, for loss detection on the laptop
-  uint16_t sampleRate;      // so the laptop never has to be told the rate
+  uint16_t sampleRate;
   uint16_t numSamples;
   int16_t samples[SAMPLES_PER_PACKET];
 };
 
-static i2s_chan_handle_t rxHandle = nullptr;   // mic (I2S port 0)
-static I2SClass spkI2S;                        // speaker (takes the free I2S port)
-static bool spkOk = false;
-static int32_t rawBuf[SAMPLES_PER_PACKET];
+static i2s_chan_handle_t txHandle = nullptr;   // I2S TX -> DAC
+static i2s_chan_handle_t rxHandle = nullptr;   // I2S RX <- mic
+static bool codecOk = false;
+static int32_t rawBuf[2 * SAMPLES_PER_PACKET]; // stereo frames: [L, R, L, R, ...]
 static AudioPacket pkt;
 static WiFiUDP udp;
 static WiFiUDP spkUdp;
 
 static StreamBufferHandle_t spkBuf = nullptr;
 static uint8_t spkPkt[1500];
-static volatile uint32_t lastSpeakingMs = 0;   // last time real audio went to the speaker
+static volatile uint32_t lastSpeakingMs = 0;
 static volatile uint32_t spkUnderruns = 0;
 
 static IPAddress targetIP;
@@ -185,26 +183,125 @@ static bool csvCapturing = false;
 static bool csvStreaming = false;
 
 // ---------------------------------------------------------------------------
+// TLV320DAC3100 control
+// ---------------------------------------------------------------------------
+
+static bool cw(uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(CODEC_ADDR);
+  Wire.write(reg);
+  Wire.write(val);
+  return Wire.endTransmission() == 0;
+}
+
+static uint8_t cr(uint8_t reg) {
+  Wire.beginTransmission(CODEC_ADDR);
+  Wire.write(reg);
+  Wire.endTransmission(false);
+  Wire.requestFrom((uint8_t)CODEC_ADDR, (uint8_t)1);
+  return Wire.available() ? Wire.read() : 0xFF;
+}
+
+// Must run AFTER the I2S clocks (BCLK/WS) are running: the DAC's PLL locks to BCLK.
+static bool codecInit() {
+  Wire.begin(CODEC_SDA_PIN, CODEC_SCL_PIN);
+  Wire.setClock(400000);
+
+  Wire.beginTransmission(CODEC_ADDR);
+  if (Wire.endTransmission() != 0) {
+    Serial.printf("TLV320DAC3100 not found at 0x%02X. Check SDA=GPIO%d, SCL=GPIO%d, "
+                  "power, and the RST pin.\n", CODEC_ADDR, CODEC_SDA_PIN, CODEC_SCL_PIN);
+    return false;
+  }
+
+  // --- page 0: reset ---
+  cw(0x00, 0x00);
+  cw(0x01, 0x01);            // software reset
+  delay(10);
+
+  // --- clocks: BCLK (1.024 MHz) -> PLL -> codec ---
+  // PLL_CLK = 1.024 MHz * R(2) * J(48) / P(1) = 98.304 MHz
+  // DAC fs  = 98.304 MHz / (NDAC 6 * MDAC 4 * DOSR 256) = 16 kHz
+  cw(0x04, 0x07);            // PLL_CLKIN = BCLK, CODEC_CLKIN = PLL
+  cw(0x06, 0x30);            // J = 48
+  cw(0x07, 0x00);            // D = 0 (MSB first, then LSB)
+  cw(0x08, 0x00);
+  cw(0x05, 0x92);            // PLL on, P = 1, R = 2
+  delay(10);
+  cw(0x0B, 0x86);            // NDAC = 6, powered up
+  cw(0x0C, 0x84);            // MDAC = 4, powered up
+  cw(0x0D, 0x01);            // DOSR = 256 (MSB)
+  cw(0x0E, 0x00);            // DOSR (LSB)
+
+  cw(0x1B, 0x30);            // I2S, 32-bit words, BCLK/WCLK are inputs (slave)
+  cw(0x3C, 0x02);            // processing block PRB_P2 (stereo, with DRC)
+  cw(0x74, 0x00);            // DAC volume not controlled by a pin
+
+#if DRC_ENABLE
+  // DRC filter coefficients (page 9), from the datasheet example
+  cw(0x00, 0x09);
+  const uint8_t hpf[] = {0x7F, 0xAB, 0x80, 0x55, 0x7F, 0x56};
+  const uint8_t lpf[] = {0x00, 0x11, 0x00, 0x11, 0x7F, 0xDE};
+  Wire.beginTransmission(CODEC_ADDR); Wire.write(0x0E); Wire.write(hpf, 6); Wire.endTransmission();
+  Wire.beginTransmission(CODEC_ADDR); Wire.write(0x14); Wire.write(lpf, 6); Wire.endTransmission();
+  cw(0x00, 0x00);
+#endif
+
+  // --- page 1: analog routing and class-D speaker driver ---
+  cw(0x00, 0x01);
+  cw(0x1F, 0x04);            // common mode 1.35 V (datasheet example)
+  cw(0x23, 0x44);            // left DAC -> left mixer, right DAC -> right mixer
+  // Class-D gain bits D4-D3: 00=6, 01=12, 10=18, 11=24 dB; D2 = 1 = not muted
+  cw(0x2A, (uint8_t)((((CLASSD_GAIN_DB / 6) - 1) << 3) | 0x04));
+  // The datasheet example also powers the headphone drivers. They are unconnected here.
+  cw(0x1F, 0xC2);
+  cw(0x20, 0x86);            // power up class-D driver
+  cw(0x26, 0x80);            // route mixer to speaker, analog volume 0 dB
+  delay(100);                // let the drivers settle before the DAC starts
+
+  // --- page 0: power up the DAC, set volume, unmute ---
+  cw(0x00, 0x00);
+  cw(0x3F, 0xD4);            // power up left + right DAC
+  const uint8_t vol = (uint8_t)(int8_t)(DAC_DIG_VOL_DB * 2);   // 0.5 dB steps
+  cw(0x41, vol);
+  cw(0x42, vol);
+#if DRC_ENABLE
+  cw(0x44, 0x7F);            // DRC on, threshold -24 dB, hysteresis 3 dB
+  cw(0x45, 0x00);            // hold 0
+  cw(0x46, DRC_ATTACK_DECAY);
+#endif
+  cw(0x40, 0x00);            // unmute DAC
+
+  // Report class-D short-circuit flag (page 1, reg 0x20, bit 0)
+  cw(0x00, 0x01);
+  uint8_t cd = cr(0x20);
+  cw(0x00, 0x00);
+  Serial.printf("TLV320DAC3100 ready: class-D %d dB, digital %d dB, DRC %s%s\n",
+                CLASSD_GAIN_DB, DAC_DIG_VOL_DB, DRC_ENABLE ? "on" : "off",
+                (cd & 1) ? "  ** class-D SHORT CIRCUIT flag set: check the speaker wiring **" : "");
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// I2S (one full-duplex port shared by the mic and the DAC)
+// ---------------------------------------------------------------------------
 
 static void setupI2S() {
   i2s_chan_config_t chanCfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-  // One DMA buffer per packet, and enough of them to hold ~128 ms, so a WiFi
-  // hiccup that stalls loop() doesn't lose audio. They only fill up during a
-  // stall (loop() then catches up), so they add no delay normally.
-  chanCfg.dma_desc_num = max(4, SAMPLE_RATE * 128 / 1000 / SAMPLES_PER_PACKET);
+  chanCfg.dma_desc_num = max(4, SAMPLE_RATE * I2S_DMA_MS / 1000 / SAMPLES_PER_PACKET);
   chanCfg.dma_frame_num = SAMPLES_PER_PACKET;
-  ESP_ERROR_CHECK(i2s_new_channel(&chanCfg, nullptr, &rxHandle));
+  ESP_ERROR_CHECK(i2s_new_channel(&chanCfg, &txHandle, &rxHandle));
 
-  // INMP441: standard (Philips) I2S, 24-bit data in a 32-bit slot, 64 SCK per frame
+  // Standard (Philips) I2S, 32-bit slots, stereo: 64 BCLK per frame = 1.024 MHz.
+  // INMP441 sends 24 bits in the left slot; the DAC is set to 32-bit I2S words.
   i2s_std_config_t stdCfg = {
     .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(SAMPLE_RATE),
-    .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_MONO),
+    .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO),
     .gpio_cfg = {
       .mclk = I2S_GPIO_UNUSED,
-      .bclk = (gpio_num_t)I2S_SCK_PIN,
+      .bclk = (gpio_num_t)I2S_BCLK_PIN,
       .ws = (gpio_num_t)I2S_WS_PIN,
-      .dout = I2S_GPIO_UNUSED,
-      .din = (gpio_num_t)I2S_SD_PIN,
+      .dout = (gpio_num_t)I2S_DOUT_PIN,
+      .din = (gpio_num_t)I2S_DIN_PIN,
       .invert_flags = {
         .mclk_inv = false,
         .bclk_inv = false,
@@ -212,19 +309,19 @@ static void setupI2S() {
       },
     },
   };
-  stdCfg.slot_cfg.slot_mask = MIC_SLOT;
 
+  ESP_ERROR_CHECK(i2s_channel_init_std_mode(txHandle, &stdCfg));
   ESP_ERROR_CHECK(i2s_channel_init_std_mode(rxHandle, &stdCfg));
+  ESP_ERROR_CHECK(i2s_channel_enable(txHandle));
   ESP_ERROR_CHECK(i2s_channel_enable(rxHandle));
 }
 
 static void speakerTask(void *);
 
 static void playBootBeep() {
-  // Same 440 Hz square wave as the Arduino "I2S simple tone" example
-  int16_t st[512];
+  int32_t st[512];                       // 256 stereo frames
   const int half = SAMPLE_RATE / 440 / 2;
-  int16_t sample = 15000;
+  int32_t sample = 8000 << 16;
   int count = 0;
   for (int done = 0; done < SAMPLE_RATE; done += 256) {
     for (int i = 0; i < 256; i++) {
@@ -232,37 +329,30 @@ static void playBootBeep() {
       count++;
       st[2 * i] = st[2 * i + 1] = sample;
     }
-    spkI2S.write((uint8_t *)st, sizeof(st));
+    size_t w = 0;
+    i2s_channel_write(txHandle, st, sizeof(st), &w, portMAX_DELAY);
   }
 }
 
-// Speaker: uses ESP_I2S, which takes whichever I2S port the mic isn't using.
-// setupI2S() (the mic) must run first.
-static void setupSpeakerI2S() {
+static void setupSpeaker() {
   spkBuf = xStreamBufferCreate(SPK_BUFFER_BYTES, 1);
-
-  spkI2S.setPins(SPK_BCLK_PIN, SPK_LRC_PIN, SPK_DIN_PIN);
-  // MAX98357A: standard I2S, 16-bit stereo (we send the same sample on both slots)
-  if (!spkI2S.begin(I2S_MODE_STD, SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO)) {
-    Serial.println("Speaker I2S failed to start! The speaker is disabled.");
+  if (!codecOk) {
+    Serial.println("Speaker disabled: the DAC did not respond.");
     return;
   }
-  spkOk = true;
-
 #if SPK_BOOT_BEEP
   Serial.println("Speaker test: playing a 1 s tone (no WiFi involved)");
   playBootBeep();
 #endif
-
   xTaskCreatePinnedToCore(speakerTask, "speaker", 4096, nullptr, 5, nullptr, 1);
 }
 
-// Pulls received audio out of the stream buffer and feeds the speaker. When
-// there is no audio it writes silence; the blocking write paces the loop.
+// Pulls received audio out of the stream buffer and feeds the DAC. When there
+// is no audio it writes silence; the blocking write paces the loop.
 static void speakerTask(void *) {
   const size_t prebuffer = (size_t)SAMPLE_RATE * 2 * SPK_PREBUFFER_MS / 1000;
   int16_t mono[256];
-  int16_t stereo[512];
+  int32_t stereo[512];
   bool playing = false;
 
   for (;;) {
@@ -287,33 +377,29 @@ static void speakerTask(void *) {
         float v = mono[i] * SPK_GAIN;
         if (v > 32767.0f) v = 32767.0f;
         if (v < -32768.0f) v = -32768.0f;
-        stereo[2 * i] = stereo[2 * i + 1] = (int16_t)v;
+        int32_t s = ((int32_t)(int16_t)v) << 16;     // 16-bit sample in a 32-bit word
+        stereo[2 * i] = stereo[2 * i + 1] = s;
       }
     }
-    spkI2S.write((uint8_t *)stereo, samples * 4);
+    size_t w = 0;
+    i2s_channel_write(txHandle, stereo, samples * 2 * sizeof(int32_t), &w, portMAX_DELAY);
   }
 }
+
+// ---------------------------------------------------------------------------
+// WiFi / UDP
+// ---------------------------------------------------------------------------
 
 static void setupWiFi() {
 #if USE_AP_MODE
   WiFi.mode(WIFI_AP);
-#else
-  WiFi.mode(WIFI_STA);
-#endif
-
-  // WROOM-DA: GPIO2 + GPIO25 select the antenna. Let the radio pick the
-  // better one automatically.
-  if (!WiFi.setDualAntennaConfig(2, 25, WIFI_RX_ANT_AUTO, WIFI_TX_ANT_AUTO)) {
-    Serial.println("Warning: dual-antenna config failed");
-  }
-
-#if USE_AP_MODE
   WiFi.softAP(AP_SSID, AP_PASS);
   WiFi.setTxPower(WIFI_TX_POWER);
   WiFi.setSleep(false);
   Serial.printf("Access point \"%s\" started. Connect the laptop to it.\n", AP_SSID);
   Serial.printf("ESP32 IP: %s\n", WiFi.softAPIP().toString().c_str());
 #else
+  WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);          // power-save adds 100+ ms of jitter; turn it off
   WiFi.setAutoReconnect(true);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
@@ -385,15 +471,20 @@ static void sendBeaconIfNeeded() {
   Serial.println("Waiting for laptop (run esp32_mic_receiver.py)...");
 }
 
-// Read one packet's worth of samples from the mic and convert to int16
+// ---------------------------------------------------------------------------
+// Mic capture
+// ---------------------------------------------------------------------------
+
+// Read one packet's worth of stereo frames, keep the mic's slot, convert to int16
 static void captureBlock() {
   size_t bytesRead = 0;
   i2s_channel_read(rxHandle, rawBuf, sizeof(rawBuf), &bytesRead, portMAX_DELAY);
-  size_t n = bytesRead / sizeof(int32_t);
+  size_t n = bytesRead / (2 * sizeof(int32_t));    // frames
 
   for (size_t i = 0; i < n; i++) {
+    int32_t raw = rawBuf[2 * i + MIC_SLOT_OFFSET];
     // 24-bit sample is left-justified in the 32-bit word
-    float x = (float)(rawBuf[i] >> 8);
+    float x = (float)(raw >> 8);
 
     // DC-blocking high-pass, ~13 Hz corner at 16 kHz
     float y = x - dcPrevIn + 0.995f * dcPrevOut;
@@ -422,7 +513,7 @@ static void captureBlock() {
   if (csvCapturing) {
     size_t room = CSV_CAPTURE_SAMPLES - csvCount;
     size_t take = n < room ? n : room;
-    memcpy(csvRaw + csvCount, rawBuf, take * sizeof(int32_t));
+    for (size_t i = 0; i < take; i++) csvRaw[csvCount + i] = rawBuf[2 * i + MIC_SLOT_OFFSET];
     memcpy(csvOut + csvCount, pkt.samples, take * sizeof(int16_t));
     csvCount += take;
   }
@@ -472,16 +563,14 @@ static void checkSerial() {
   }
 }
 
-// Once the capture buffer is full, print it as CSV between CSV_BEGIN and
-// CSV_END lines, then free it
 static void dumpCsvIfDone() {
   if (!csvCapturing || csvCount < CSV_CAPTURE_SAMPLES) return;
   csvCapturing = false;
 
-  Serial.printf("CSV_BEGIN samples=%u rate=%d gain=%.1f streaming=%d rssi=%d\n",
-                (unsigned)csvCount, SAMPLE_RATE, MIC_GAIN, (csvStreaming && haveTarget) ? 1 : 0,
-                WiFi.getMode() == WIFI_AP ? 0 : WiFi.RSSI());
-  Serial.println("sample,raw32_hex,mic24,out16");
+  // Serial.printf("CSV_BEGIN samples=%u rate=%d gain=%.1f streaming=%d rssi=%d\n",
+  //               (unsigned)csvCount, SAMPLE_RATE, MIC_GAIN, (csvStreaming && haveTarget) ? 1 : 0,
+  //               WiFi.getMode() == WIFI_AP ? 0 : WiFi.RSSI());
+  // Serial.println("sample,raw32_hex,mic24,out16");
   for (size_t i = 0; i < csvCount; i++) {
     Serial.printf("%u,%08lX,%ld,%d\n", (unsigned)i, (unsigned long)(uint32_t)csvRaw[i],
                   (long)(csvRaw[i] >> 8), csvOut[i]);
@@ -498,8 +587,12 @@ static void dumpCsvIfDone() {
 
 void setup() {
   Serial.begin(115200);
-  delay(300);
-  Serial.println("\nESP32 INMP441 UDP mic streamer + I2S speaker");
+  delay(1000);
+  Serial.println("\nXIAO ESP32S3 + INMP441 mic + TLV320DAC3100 speaker");
+
+  // Hold the DAC in reset until the I2S clocks are running
+  pinMode(CODEC_RST_PIN, OUTPUT);
+  digitalWrite(CODEC_RST_PIN, LOW);
 
   setupWiFi();
   udp.begin(ESP_PORT);
@@ -519,8 +612,12 @@ void setup() {
     Serial.printf("Streaming to fixed address %s:%u\n", FIXED_PC_IP, PC_PORT);
   }
 
-  setupI2S();
-  setupSpeakerI2S();
+  setupI2S();                              // BCLK and WS start here
+  delay(20);
+  digitalWrite(CODEC_RST_PIN, HIGH);       // release the DAC now that BCLK is running
+  delay(20);
+  codecOk = codecInit();
+  setupSpeaker();
 
   // INMP441 needs a moment after the clock starts; discard ~300 ms
   for (int i = 0; i < (SAMPLE_RATE * 3 / 10) / SAMPLES_PER_PACKET; i++) captureBlock();

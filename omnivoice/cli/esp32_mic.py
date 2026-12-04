@@ -304,12 +304,7 @@ class UtteranceDetector:
         self._floor_hist = deque(maxlen=self._blocks(FLOOR_SECONDS))
         self._preroll = deque(maxlen=self._blocks(PREROLL_SECONDS))
         self._segment = None
-        speaker_recognizer = SpeakerRecognizer(
-        enrollment_files={
-            "Luke": "luke_enroll.wav",
-        },
-        threshold=0.25
-        )
+        
 
     def _blocks(self, seconds):
         return max(1, int(round(seconds / BLOCK_SECONDS)))
@@ -361,9 +356,5 @@ class UtteranceDetector:
                 # drop most of the trailing quiet; it only invites hallucinations
                 keep = len(seg["blocks"]) - max(0, seg["quiet"] - self._blocks(TAIL_SECONDS))
                 #self.on_utterance(np.concatenate(seg["blocks"][:keep]), time.monotonic())
-                audio = np.concatenate(seg["blocks"][:keep])
-                timestamp = time.monotonic()
 
-                speaker, score = self.speaker_recognizer.identify_speaker(audio)
-
-                self.on_utterance(audio, timestamp, speaker, score)
+                self.on_utterance(np.concatenate(seg["blocks"][:keep]), time.monotonic())
