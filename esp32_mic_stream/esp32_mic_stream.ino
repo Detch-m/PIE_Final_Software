@@ -68,7 +68,7 @@ const char *AP_SSID = "ESP32-Mic";             // used when USE_AP_MODE == 1
 const char *AP_PASS = "micstream123";          // at least 8 characters
 
 // Laptop's IPv4 address (run "ipconfig"). Leave "" to use automatic discovery.
-const char *FIXED_PC_IP = "192.168.35.237 ";
+const char *FIXED_PC_IP = "192.168.32.129";
 
 // WiFi transmit power. 11 dBm streamed cleanly on the old board; raise it
 // (WIFI_POWER_13dBm, _15dBm, ...) only if the signal is too weak.
@@ -342,7 +342,7 @@ static void setupSpeaker() {
   }
 #if SPK_BOOT_BEEP
   Serial.println("Speaker test: playing a 1 s tone (no WiFi involved)");
-  playBootBeep();
+  //playBootBeep();
 #endif
   xTaskCreatePinnedToCore(speakerTask, "speaker", 4096, nullptr, 5, nullptr, 1);
 }
