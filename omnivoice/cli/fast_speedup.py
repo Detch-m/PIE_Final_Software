@@ -84,6 +84,8 @@ _TR_LLM_REPO = "typhoon-ai/typhoon-translate1.5-4b-gguf"
 _TR_LLM_FILE = "typhoon-translate1.5-4b-q4_k_m.gguf"
 _TR_LLM_PORT = 8091
 _TR_ASR_MODEL = "large-v3-turbo"
+_TR_AUTO_PAIR = ("th-en", "en-th")
+_TR_AUTO_THAI_MIN = 0.02
 _TR_MAX_CHARS_PER_SECOND = 25  # more transcript than this per second of audio is a hallucination
 _TR_LOG_HEADERS = ["#", "You said", "Translation", "Recognize", "Translate", "Voice", "Total", "Path"]
 # English sample sentences for prewarming the translate tab's output lengths
@@ -307,6 +309,7 @@ class LlmServer:
             except OSError:
                 pass
             if time.monotonic() > deadline:
+                self.close()
                 raise RuntimeError(f"llama-server did not start; see {log_path}")
             time.sleep(0.5)
 
@@ -323,6 +326,25 @@ class LlmServer:
     def close(self):
         if self.proc is not None and self.proc.poll() is None:
             self.proc.terminate()
+
+
+class _ThaiOrEnglish:
+    def __init__(self, model):
+        self._model = model
+        self.lang = None
+
+    def __getattr__(self, name):
+        return getattr(self._model, name)
+
+    def detect_language(self, encoder_output):
+        out = []
+        for res in self._model.detect_language(encoder_output):
+            p = dict(res)
+            th, en = p.get("<|th|>", 0.0), p.get("<|en|>", 0.0)
+            lang = "th" if th >= _TR_AUTO_THAI_MIN * ((th + en) or 1.0) else "en"
+            out.append([(f"<|{lang}|>", 1.0)])
+        self.lang = out[0][0][0][2:-2]
+        return out
 
 
 class Translator:
@@ -343,15 +365,7 @@ class Translator:
         # first, so their one-time loading peaks land while the least memory
         # is in use (Windows' commit limit, not VRAM, is what runs out).
         if mt == "nllb":
-            from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
-
-            path = _fp16_safetensors_checkpoint(mt_model)
-            self.tokenizer = AutoTokenizer.from_pretrained(path)
-            self.mt = (
-                AutoModelForSeq2SeqLM.from_pretrained(path, dtype=torch.float16)
-                .to(model.device)
-                .eval()
-            )
+            self._load_nllb(mt_model)
         if asr == "fast":
             from faster_whisper import WhisperModel
 
@@ -364,27 +378,55 @@ class Translator:
         elif model._asr_pipe is None:
             model.load_asr_model()
         if mt == "llm":
-            self.llm = LlmServer(llm_url, llama_server, llm_gguf, llm_model)
+            try:
+                self.llm = LlmServer(llm_url, llama_server, llm_gguf, llm_model)
+            except Exception as e:
+                logging.warning(f"LLM translator unavailable ({e}); using {mt_model}")
+                self.mt_kind = "nllb"
+                self._load_nllb(mt_model)
 
-    def _transcribe(self, wav: np.ndarray, sr: int, language: str) -> str:
+    def _load_nllb(self, mt_model):
+        from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+
+        path = _fp16_safetensors_checkpoint(mt_model)
+        self.tokenizer = AutoTokenizer.from_pretrained(path)
+        self.mt = (
+            AutoModelForSeq2SeqLM.from_pretrained(path, dtype=torch.float16)
+            .to(self.engine.model.device)
+            .eval()
+        )
+
+    def _transcribe(self, wav: np.ndarray, sr: int, language: str, auto: bool = False):
         if self.asr_kind == "fast":
-            segments, _ = self.whisper.transcribe(
-                _to_16k(wav, sr), language=language, task="transcribe", beam_size=1,
-                temperature=0.0, condition_on_previous_text=False, without_timestamps=True,
-            )
-            return "".join(s.text for s in segments).strip()
+            kw = dict(task="transcribe", beam_size=1, temperature=0.0,
+                      condition_on_previous_text=False, without_timestamps=True)
+            if not auto:
+                segments, _ = self.whisper.transcribe(_to_16k(wav, sr), language=language, **kw)
+                return "".join(s.text for s in segments).strip(), language
+            model = self.whisper.model
+            self.whisper.model = guess = _ThaiOrEnglish(model)
+            try:
+                segments, _ = self.whisper.transcribe(_to_16k(wav, sr), language="th",
+                                                      multilingual=True, **kw)
+                return "".join(s.text for s in segments).strip(), guess.lang or language
+            finally:
+                self.whisper.model = model
         return self.engine.model._asr_pipe(
             {"array": wav, "sampling_rate": sr},
             generate_kwargs={"language": language, "task": "transcribe"},
-        )["text"].strip()
+        )["text"].strip(), language
 
     @torch.inference_mode()
-    def __call__(self, wav: np.ndarray, sr: int, direction: str, rules: Optional[str] = None):
-        """Returns (source text, translated text, recognize s, translate s)."""
+    def __call__(self, wav: np.ndarray, sr: int, direction: str, rules: Optional[str] = None,
+                 auto: bool = False):
+        """Returns (source text, translated text, recognize s, translate s, direction)."""
+        auto = auto and self.asr_kind == "fast" and direction in _TR_AUTO_PAIR
         d = _TR_DIRECTIONS[direction]
         with self.engine.lock:
             t0 = time.perf_counter()
-            source = self._transcribe(wav, sr, d["asr"])
+            source, lang = self._transcribe(wav, sr, d["asr"], auto)
+            if auto:
+                direction = "th-en" if lang == "th" else "en-th"
             t1 = time.perf_counter()
             if len(source) > _TR_MAX_CHARS_PER_SECOND * len(wav) / sr + 20:
                 # Whisper on noise can loop ("คิดว่าคิดว่า…" x100); far more text
@@ -395,7 +437,7 @@ class Translator:
                 source = ""
             target = self.translate_text(source, direction, rules)
             t2 = time.perf_counter()
-        return source, target, t1 - t0, t2 - t1
+        return source, target, t1 - t0, t2 - t1, direction
 
     @torch.inference_mode()
     def translate_text(self, text: str, direction: str, rules: Optional[str] = None) -> str:
@@ -490,12 +532,12 @@ class HandsFree:
             if not self.enabled:
                 continue
             cfg = dict(self.config)
-            d = _TR_DIRECTIONS[cfg["direction"]]
             try:
                 self.state = "translating"
-                source, target, t_asr, t_mt = self.translator(
-                    wav, rate, cfg["direction"], cfg.get("rules")
+                source, target, t_asr, t_mt, direction = self.translator(
+                    wav, rate, cfg["direction"], cfg.get("rules"), cfg.get("auto", False)
                 )
+                d = _TR_DIRECTIONS[direction]
                 if not target:
                     continue
                 audio, t_tts, recorded = self.engine.synthesize(
@@ -510,7 +552,7 @@ class HandsFree:
                 logging.info(
                     "hands-free %s: %.1fs heard, %.0f dB over the room | recognize %.2fs +"
                     " translate %.2fs + voice %.2fs = %.2fs after you stopped | %s -> %s",
-                    cfg["direction"], len(wav) / rate, self.detector.last_over_room_db or 0,
+                    direction, len(wav) / rate, self.detector.last_over_room_db or 0,
                     t_asr, t_mt, t_tts, turn["total"], source, target,
                 )
                 if not self.enabled:
@@ -685,6 +727,7 @@ def build_app(
     translate_direction: str = "th-en",
     hands_free: Optional[HandsFree] = None,
     translate_directions=("th-en", "en-th"),
+    translate_auto: bool = False,
 ) -> gr.Blocks:
     model = engine.model
     sr = model.sampling_rate
@@ -856,7 +899,8 @@ def build_app(
             f" + voice {mean('tts'):.2f}"
         )
 
-    def translate_turn(rec, turns, direction, ref_aud, ref_txt, n_steps, guid, spd, rules=None):
+    def translate_turn(rec, turns, direction, ref_aud, ref_txt, n_steps, guid, spd, rules=None,
+                       auto=False):
         if rec is None:
             raise gr.Error("No recording arrived. Record a sentence, then press stop.")
         if not ref_aud:
@@ -866,7 +910,8 @@ def build_app(
         if len(wav) < 0.3 * sr_in:
             raise gr.Error("That recording is too short. Hold record while you speak.")
         try:
-            source, target, t_asr, t_mt = translator(wav, sr_in, direction, rules)
+            source, target, t_asr, t_mt, direction = translator(wav, sr_in, direction, rules,
+                                                                bool(auto))
             if not target:
                 raise gr.Error("Didn't catch any speech. Try again a bit closer to the mic.")
             audio, t_tts, recorded = engine.synthesize(
@@ -913,13 +958,15 @@ def build_app(
     def hf_set_mute(on):
         hands_free.mute_while_playing = bool(on)
 
-    def hf_configure(direction, ref_aud_, ref_txt_, n_steps, guid, spd, rules=None):
+    def hf_configure(direction, ref_aud_, ref_txt_, n_steps, guid, spd, rules=None, auto=None):
         hands_free.configure(
             direction=direction, ref_audio=ref_aud_, ref_text=ref_txt_,
             num_step=int(n_steps), guidance=float(guid), speed=float(spd),
         )
         if rules is not None:
             hands_free.config["rules"] = rules
+        if auto is not None:
+            hands_free.config["auto"] = bool(auto)
 
     def hf_tick(turns_, seen):
         """Status line, plus any turns the background worker added since."""
@@ -1063,6 +1110,12 @@ by Xiaomi AI Lab Next-gen Kaldi team.
                         value=translate_direction,
                         label="Direction",
                     )
+                    tr_auto = gr.Checkbox(
+                        value=translate_auto,
+                        label="Auto-detect Thai / English",
+                        visible=translator.asr_kind == "fast"
+                        and all(k in translate_directions for k in _TR_AUTO_PAIR),
+                    )
                     tr_rules = gr.Textbox(
                         value=translator.rules,
                         lines=2,
@@ -1111,7 +1164,7 @@ by Xiaomi AI Lab Next-gen Kaldi team.
                         wrap=True,
                     )
                     tr_inputs = [mic, turns, tr_dir, ref_aud, ref_txt, steps, guidance, speed,
-                                 tr_rules]
+                                 tr_rules, tr_auto]
                     tr_outputs = [tr_audio, tr_source, tr_target, tr_stats, tr_log,
                                   tr_summary, turns]
                     mic.stop_recording(translate_turn, tr_inputs, tr_outputs)
@@ -1125,7 +1178,7 @@ by Xiaomi AI Lab Next-gen Kaldi team.
                         app.load(lambda: (hands_free.enabled, hands_free.mute_while_playing),
                                  None, [hf_on, hf_mute])
                         hf_settings = [tr_dir, ref_aud, ref_txt, steps, guidance, speed,
-                                       tr_rules]
+                                       tr_rules, tr_auto]
                         for comp in hf_settings:
                             comp.change(hf_configure, hf_settings, None, show_progress="hidden")
                         hf_seen = gr.State(0)
@@ -1299,6 +1352,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--asr", choices=["fast", "hf"], default="fast")
     parser.add_argument("--asr-model", default=_TR_ASR_MODEL)
     parser.add_argument("--asr-compute-type", default="int8_float16")
+    parser.add_argument("--translate-auto", action="store_true", default=False)
     parser.add_argument("--translate-directions", nargs="+", choices=list(_TR_DIRECTIONS),
                         default=["th-en", "en-th"],
                         help="With --translate: the directions the tab offers, in order"
@@ -1397,7 +1451,7 @@ def main(argv=None) -> int:
 
             dirs = args.translate_directions
             warm = next((k for k in dirs if _TR_DIRECTIONS[k]["said"] == language), dirs[0])
-            source, target, _, _ = translator(
+            source, target, _, _, _ = translator(
                 load_audio(args.ref_audio, 16000)[0], 16000, warm
             )
             with engine.lock:
@@ -1430,7 +1484,8 @@ def main(argv=None) -> int:
         hands_free = HandsFree(
             engine, translator,
             dict(direction=args.translate_direction, ref_audio=args.ref_audio,
-                 ref_text=ref_text, num_step=args.num_step, guidance=2.0, speed=1.0),
+                 ref_text=ref_text, num_step=args.num_step, guidance=2.0, speed=1.0,
+                 auto=args.translate_auto),
             esp_ip=args.esp32_ip, speaker=speaker, esp_speaker=esp_speaker,
         )
         logging.info("Hands-free: listening for the ESP32 mic on UDP 5005")
@@ -1445,6 +1500,7 @@ def main(argv=None) -> int:
         translate_direction=args.translate_direction,
         hands_free=hands_free,
         translate_directions=args.translate_directions,
+        translate_auto=args.translate_auto,
     )
     app.queue().launch(
         server_name=args.ip,
