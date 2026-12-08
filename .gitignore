@@ -29,3 +29,5 @@ examples/exp*
 *.wav
 *.jsonl
 llama.cpp/
+enroll/
+skill.md

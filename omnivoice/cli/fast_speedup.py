@@ -1364,6 +1364,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--asr-model", default=_TR_ASR_MODEL)
     parser.add_argument("--asr-compute-type", default="int8_float16")
     parser.add_argument("--translate-auto", action="store_true", default=False)
+    parser.add_argument("--panel-port", type=int, default=None)
     parser.add_argument("--translate-directions", nargs="+", choices=list(_TR_DIRECTIONS),
                         default=["th-en", "en-th"],
                         help="With --translate: the directions the tab offers, in order"
@@ -1511,6 +1512,12 @@ def main(argv=None) -> int:
             speaker_recognizer=recognizer, only_speaker=args.only_speaker,
         )
         logging.info("Hands-free: listening for the ESP32 mic on UDP 5005")
+
+    if args.panel_port and translator is not None:
+        from omnivoice.cli.panel import start_panel
+
+        start_panel(engine, translator, hands_free, _TR_DIRECTIONS, args.panel_port,
+                    ref_audio=args.ref_audio, ref_text=ref_text, num_step=args.num_step)
 
     app = build_app(
         engine,

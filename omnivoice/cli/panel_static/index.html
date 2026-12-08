@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Translator Mask</title>
+<link rel="stylesheet" href="/static/panel.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">Translator Mask</div>
+  <div class="status" id="status">Starting…</div>
+  <label class="switch" id="hfWrap" hidden>
+    <input type="checkbox" id="hf"><span class="track"></span><span>Hands-free (ESP32)</span>
+  </label>
+</header>
+
+<main class="grid">
+  <section class="card">
+    <h2><span class="num">2</span>Language &amp; voice</h2>
+    <div class="langs">
+      <div class="lang">
+        <div class="label">I speak</div>
+        <div class="seg" id="input">
+          <button data-v="th">ไทย</button><button data-v="en">English</button><button data-v="auto">Auto</button>
+        </div>
+      </div>
+      <button class="swap" id="swap" title="Swap languages">⇄</button>
+      <div class="lang">
+        <div class="label">They hear</div>
+        <div class="seg" id="output"><button data-v="en">English</button><button data-v="th">ไทย</button></div>
+      </div>
+    </div>
+    <div class="label">Voice</div>
+    <div class="voices" id="voices"></div>
+    <button class="link" id="recal">Calibrate my voice again</button>
+    <p class="note" id="filterNote"></p>
+  </section>
+
+  <section class="card talk">
+    <button class="ptt" id="ptt"><span id="pttLabel">Hold to talk</span></button>
+    <div class="hint" id="hint">Hold the button, or the space bar, while you speak.</div>
+    <div class="result" id="result" hidden>
+      <div class="said"><div class="label" id="saidLabel">You said</div><p id="said"></p></div>
+      <div class="heard"><div class="label" id="heardLabel">Translation</div><p id="heard"></p></div>
+      <div class="times" id="times"></div>
+    </div>
+    <div class="label logtitle">Conversation</div>
+    <ol class="log" id="log"></ol>
+  </section>
+
+  <section class="card">
+    <h2><span class="num">3</span>Settings</h2>
+    <label class="field">Voice speed <output id="speedOut"></output>
+      <input type="range" id="speed" min="0.8" max="1.5" step="0.05"></label>
+    <label class="field">Pause that ends a sentence <small>(hands-free)</small> <output id="pauseOut"></output>
+      <input type="range" id="pause" min="0.1" max="1.0" step="0.05"></label>
+    <label class="field">Translation rules <small>(skill.md, one per line)</small>
+      <textarea id="rules" rows="4" placeholder="The listener is older than me; call them พี่."></textarea></label>
+    <label class="field">Protected words <small>(one per line, or "word = translation")</small>
+      <textarea id="vocab" rows="3" placeholder="Olin&#10;PIE = PIE"></textarea></label>
+    <label class="check"><input type="checkbox" id="ctx"> Keep context (use the last 2 sentences)</label>
+  </section>
+</main>
+
+<div class="overlay" id="calib" hidden>
+  <div class="dialog">
+    <h2><span class="num">1</span>Calibrate voice recognition</h2>
+    <p>Press Calibrate and read this aloud for 6 seconds. The mask then translates only your voice,
+      and the voice “My voice” will sound like you.</p>
+    <blockquote>สวัสดี วันนี้อากาศดีมาก กำลังทดสอบหน้ากากแปลภาษา<br>
+      Hello, this is my voice, and I am testing the translator mask.</blockquote>
+    <div class="meter"><div id="meterBar"></div></div>
+    <p class="msg" id="calibMsg"></p>
+    <div class="buttons"><button class="primary" id="calibGo">Calibrate</button><button id="calibSkip">Skip</button></div>
+  </div>
+</div>
+<script src="/static/panel.js"></script>
+</body>
+</html>
