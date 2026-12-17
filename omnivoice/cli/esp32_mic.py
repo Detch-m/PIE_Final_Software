@@ -288,7 +288,7 @@ class UtteranceDetector:
     While muted (e.g. our own speech is playing), audio is dropped.
     """
 
-    def __init__(self, rate: int, on_utterance: Callable[[np.ndarray, float], None]):
+    def __init__(self, rate: int, on_utterance: Callable[[np.ndarray, float], None],is_target=None):
         self.rate = rate
         self.on_utterance = on_utterance
         self.block = int(round(rate * BLOCK_SECONDS))
@@ -304,6 +304,10 @@ class UtteranceDetector:
         self._floor_hist = deque(maxlen=self._blocks(FLOOR_SECONDS))
         self._preroll = deque(maxlen=self._blocks(PREROLL_SECONDS))
         self._segment = None
+        self.is_target = is_target          # callable(np.ndarray) -> bool
+        self._next_check = 0
+        self._miss = 0
+        self._last_target_end = 0           # block index where Luke was last heard
         
 
     def _blocks(self, seconds):
@@ -331,6 +335,7 @@ class UtteranceDetector:
             return
 
         seg = self._segment
+        
         if seg is None:
             self._preroll.append(b)
             self._floor_hist.append(db)
@@ -340,9 +345,33 @@ class UtteranceDetector:
             if db > self.floor_db + START_MARGIN_DB:
                 self._segment = {"blocks": list(self._preroll), "levels": [db], "quiet": 0}
                 self._preroll.clear()
+                self._next_check = self._blocks(0.9)   # first check after 0.9 s
+                self._miss = 0
+                self._last_target_end = 0
             return
 
         seg["blocks"].append(b)
+        n = len(seg["blocks"])
+
+        # ask the speaker check every ~0.3 s whether the latest 0.9 s is the target
+        if self.is_target is not None and n >= self._next_check:
+            self._next_check = n + self._blocks(0.3)
+            tail = np.concatenate(seg["blocks"][-self._blocks(0.9):])
+            if self.is_target(tail):
+                self._miss = 0
+                self._last_target_end = n
+            else:
+                self._miss += 1
+            if self._miss >= 3:                      # ~1 s of non-target audio
+                self._segment = None
+                if self._last_target_end > 0 and \
+                        len(seg["levels"]) >= self._blocks(MIN_SPEECH_SECONDS):
+                    self.last_over_room_db = float(np.percentile(seg["levels"], 90)) - self.floor_db
+                    self.on_utterance(
+                        np.concatenate(seg["blocks"][:self._last_target_end]),
+                        time.monotonic())
+                return                               # never heard the target: drop the clip
+
         if db > self.floor_db + KEEP_MARGIN_DB:
             seg["levels"].append(db)
             seg["quiet"] = 0
@@ -353,8 +382,5 @@ class UtteranceDetector:
             self._segment = None
             if len(seg["levels"]) >= self._blocks(MIN_SPEECH_SECONDS):
                 self.last_over_room_db = float(np.percentile(seg["levels"], 90)) - self.floor_db
-                # drop most of the trailing quiet; it only invites hallucinations
                 keep = len(seg["blocks"]) - max(0, seg["quiet"] - self._blocks(TAIL_SECONDS))
-                #self.on_utterance(np.concatenate(seg["blocks"][:keep]), time.monotonic())
-
                 self.on_utterance(np.concatenate(seg["blocks"][:keep]), time.monotonic())

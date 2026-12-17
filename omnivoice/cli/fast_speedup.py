@@ -327,6 +327,7 @@ class HandsFree:
         # None -> play on this laptop's speakers with sounddevice
         self.speaker_recognizer = speaker_recognizer
         self.only_speaker = only_speaker
+        self._id_lock = threading.Lock()
         self.esp_speaker = esp_speaker
         self.sd = None
         if esp_speaker is None:
@@ -365,7 +366,7 @@ class HandsFree:
         from omnivoice.cli.esp32_mic import UtteranceDetector
 
         if self.detector is None or self.detector.rate != rate:
-            self.detector = UtteranceDetector(rate, self._on_utterance)
+            self.detector = UtteranceDetector(rate, self._on_utterance,is_target=self._is_target)
         self.detector.muted = (self.playing and self.mute_while_playing) or not self.enabled
         self.detector.feed(samples)
 
@@ -375,7 +376,50 @@ class HandsFree:
         except queue.Full:
             logging.info("hands-free: busy, dropped a %.1fs utterance",
                          len(wav) / self.detector.rate)
+    
+    def _identify(self, wav, rate):
+        with self._id_lock:      # the mic thread and worker thread both call this
+            return self.speaker_recognizer.identify(wav, rate)
 
+    def _is_target(self, wav):
+        if self.speaker_recognizer is None or not self.only_speaker:
+            return True
+        allowed = ({self.only_speaker} if isinstance(self.only_speaker, str)
+                   else set(self.only_speaker))
+        rate = self.detector.rate if self.detector else 16000
+        return self._identify(wav, rate)[0] in allowed
+    def _filter_speaker(self, wav, rate):
+        """keeps only the designated speaker's voice"""
+        allowed = ({self.only_speaker} if isinstance(self.only_speaker, str)
+                else set(self.only_speaker))
+        win, hop = int(0.9 * rate), int(0.3 * rate)
+        if len(wav) < win:
+            who, score, _ = self.speaker_recognizer.identify(wav, rate)
+            logging.info("speaker: %s (%.2f)", who, score)
+            return wav if who in allowed else None
+
+        keep = np.zeros(len(wav), bool)
+        last = len(wav) - win
+        starts = list(range(0, last + 1, hop))
+        if starts[-1] != last:
+            starts.append(last)
+
+        for i, s in enumerate(starts):
+            who, score, _ = self.speaker_recognizer.identify(wav[s:s + win], rate)
+            logging.info("speaker @%.1fs: %s (%.2f)", s / rate, who, score)
+            if who in allowed:
+                a = s + (win - hop) // 2          # center of the window
+                b = a + hop
+                if i == 0:
+                    a = s                          # first window covers the start
+                if i == len(starts) - 1:
+                    b = s + win                    # last window covers the end
+                keep[a:b] = True
+
+        if keep.sum() < 0.5 * rate:
+            return None
+        return wav[keep]
+    
     def _work(self):
         while True:
             wav, rate, ended_at = self._jobs.get()
@@ -389,7 +433,9 @@ class HandsFree:
                     who, score, scores = self.speaker_recognizer.identify(wav, rate)
                     logging.info("speaker: %s (%.2f) %s", who, score,
                                  {k: round(v, 2) for k, v in scores.items()})
-                    if self.only_speaker and who != self.only_speaker:
+                    if self.speaker_recognizer is not None and self.only_speaker:
+                        wav = self._filter_speaker(wav, rate)
+                    if wav is None:
                         continue
                 self.state = "translating"            
 
