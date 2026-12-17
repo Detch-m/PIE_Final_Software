@@ -60,7 +60,7 @@ from omnivoice.cli.demo import (
 )
 from omnivoice.models.omnivoice_fast import apply_fast, prewarm
 from omnivoice.utils.common import get_best_device
-
+import scipy.io.wavfile as wf
 _GAP_SECONDS = 0.35  # silence between lines in the whole-conversation clip
 _PROMPT_CACHE_SIZE = 8
 _LOG_HEADERS = ["#", "Line", "Speech (s)", "Time (s)", "× real time", "Path"]
@@ -270,11 +270,13 @@ class Translator:
     def __call__(self, wav: np.ndarray, sr: int, direction: str):
         """Returns (source text, translated text, recognize s, translate s)."""
         d = _TR_DIRECTIONS[direction]
+        dur = len(wav) / sr
         with self.engine.lock:
             t0 = time.perf_counter()
             source = self.engine.model._asr_pipe(
                 {"array": wav, "sampling_rate": sr},
-                generate_kwargs={"language": d["asr"], "task": "transcribe"},
+                generate_kwargs={"language": d["asr"], "task": "transcribe",
+                                 "max_new_tokens": int(dur * 12) + 20},
             )["text"].strip()
             t1 = time.perf_counter()
             if len(source) > _TR_MAX_CHARS_PER_SECOND * len(wav) / sr + 20:
@@ -305,7 +307,31 @@ class Translator:
         )
         return self.tokenizer.batch_decode(out, skip_special_tokens=True)[0].strip()
 
+def _brighten(wav, rate, shelf_db=6.0, shelf_hz=2000.0, hp_hz=100.0):
+    """Mask-mic cleanup before Whisper: cut thumps below hp_hz, then lift
+    everything above shelf_hz by shelf_db (RBJ high-shelf biquad)."""
+    from scipy.signal import butter, lfilter, sosfilt
 
+    x = np.asarray(wav, dtype=np.float32)
+    if hp_hz:
+        x = sosfilt(butter(2, hp_hz, btype="highpass", fs=rate, output="sos"), x)
+    if shelf_db:
+        A = 10 ** (shelf_db / 40)
+        w0 = 2 * np.pi * shelf_hz / rate
+        cw, sw = np.cos(w0), np.sin(w0)
+        alpha = sw / 2 * np.sqrt(2.0)               # shelf slope S = 1
+        sq = 2 * np.sqrt(A) * alpha
+        b = [A * ((A + 1) + (A - 1) * cw + sq),
+             -2 * A * ((A - 1) + (A + 1) * cw),
+             A * ((A + 1) + (A - 1) * cw - sq)]
+        a = [(A + 1) - (A - 1) * cw + sq,
+             2 * ((A - 1) - (A + 1) * cw),
+             (A + 1) - (A - 1) * cw - sq]
+        x = lfilter(np.array(b) / a[0], np.array(a) / a[0], x)
+    peak = float(np.max(np.abs(x))) if len(x) else 0.0
+    if peak > 0.98:                                  # keep it from clipping
+        x = x * (0.98 / peak)
+    return x.astype(np.float32)
 class HandsFree:
     """ESP32 WiFi mic -> utterances -> translate -> laptop speakers, running
     in the background (--esp32). The page only shows its status and turns.
@@ -387,7 +413,11 @@ class HandsFree:
         allowed = ({self.only_speaker} if isinstance(self.only_speaker, str)
                    else set(self.only_speaker))
         rate = self.detector.rate if self.detector else 16000
-        return self._identify(wav, rate)[0] in allowed
+        try:
+            return self._identify(wav, rate)[0] in allowed
+        except Exception:
+            logging.exception("speaker check failed")
+            return True      # on error, don't cut the clip
     def _filter_speaker(self, wav, rate):
         """keeps only the designated speaker's voice"""
         allowed = ({self.only_speaker} if isinstance(self.only_speaker, str)
@@ -415,7 +445,17 @@ class HandsFree:
                 if i == len(starts) - 1:
                     b = s + win                    # last window covers the end
                 keep[a:b] = True
-
+        idx = np.flatnonzero(keep)
+        if len(idx):
+            for g in np.flatnonzero(np.diff(idx) > 1):
+                a, b = idx[g] + 1, idx[g + 1]
+                if b - a <= int(1.0 * rate):
+                    keep[a:b] = True
+        pad = int(0.15 * rate)
+        padded = keep.copy()
+        for j in np.flatnonzero(keep[1:] != keep[:-1]):
+            padded[max(0, j - pad):j + 1 + pad] = True
+        keep = padded
         if keep.sum() < 0.5 * rate:
             return None
         return wav[keep]
@@ -426,19 +466,26 @@ class HandsFree:
             if not self.enabled:
                 continue
             cfg = dict(self.config)
+            
+            wf.write("last_clip.wav", rate, (np.clip(wav, -1, 1) * 32767).astype(np.int16))
             d = _TR_DIRECTIONS[cfg["direction"]]
             try:
                 who, score = None, None
-                if self.speaker_recognizer is not None:
-                    who, score, scores = self.speaker_recognizer.identify(wav, rate)
+                if self.speaker_recognizer is not None and self.only_speaker:
+                    allowed = ({self.only_speaker} if isinstance(self.only_speaker, str)
+                               else set(self.only_speaker))
+                    who, score, scores = self._identify(wav, rate)
                     logging.info("speaker: %s (%.2f) %s", who, score,
                                  {k: round(v, 2) for k, v in scores.items()})
-                    if self.speaker_recognizer is not None and self.only_speaker:
-                        wav = self._filter_speaker(wav, rate)
+                    if who in allowed and score >= 0.3:
+                        pass                            # clearly Luke: keep everything
+                    else:
+                        wav = self._filter_speaker(wav, rate)   # mixed or unsure: trim
                     if wav is None:
                         continue
+                
                 self.state = "translating"            
-
+                wav = _brighten(wav, rate)
                 source, target, t_asr, t_mt = self.translator(wav, rate, cfg["direction"])
                 if not target:
                     continue

@@ -25,7 +25,7 @@ class Esp32Speaker:
 
     def __init__(self, ip: Optional[str] = None, port: int = ESP_SPEAKER_PORT,
                  esp_rate: int = 16000, chunk_ms: int = 20, lead_ms: int = 150,
-                 target_peak: float =0.97, target_rms: float = 0.25):
+                 target_peak: float =0.67, target_rms: float = 0.25):
         self.ip = ip
         self.port = port
         self.esp_rate = esp_rate        # must equal SAMPLE_RATE in the .ino

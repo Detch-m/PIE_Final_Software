@@ -90,7 +90,7 @@ const char *FIXED_PC_IP = "192.168.34.65";
 // The DAC's PLL numbers in codecInit() are worked out for 16000 Hz only.
 #define SAMPLE_RATE 16000
 #define SAMPLES_PER_PACKET 64    // 64 @ 16 kHz = 4 ms of audio per UDP packet
-#define MIC_GAIN 8.0f            // digital mic gain. 16 was clipping; raise only if too quiet
+#define MIC_GAIN 3.0f            // digital mic gain. 16 was clipping; raise only if too quiet
 
 // INMP441 with L/R tied to GND sends in the LEFT slot (0). If the level stays
 // at 0 / -inf dB on the serial monitor, change this to 1 (right slot).

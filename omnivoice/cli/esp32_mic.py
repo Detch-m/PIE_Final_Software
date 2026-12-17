@@ -59,13 +59,13 @@ DETECT_BAND_HZ = (1000, 4000)
 BLOCK_SECONDS = 0.032  # analysis block
 START_MARGIN_DB = 12.0  # a block this far above the room level starts an utterance
 KEEP_MARGIN_DB = 6.0  # blocks this far above it keep the utterance going
-MIN_SPEECH_SECONDS = 0.35  # ignore shorter bursts (taps, clicks)
+MIN_SPEECH_SECONDS = 1  # ignore shorter bursts (taps, clicks)
 HANGOVER_SECONDS = 0.2  # this much quiet ends an utterance
 PREROLL_SECONDS = 0.3  # audio kept from just before an utterance starts
 TAIL_SECONDS = 0.2  # quiet kept after it ends
-MAX_UTTERANCE_SECONDS = 10.0  # cut off long utterances (longer speech -> bigger GPU buffers)
+MAX_UTTERANCE_SECONDS = 30.0  # cut off long utterances (longer speech -> bigger GPU buffers)
 FLOOR_SECONDS = 8.0  # room level = 20th percentile of this much recent non-speech
-FLOOR_WARMUP_SECONDS = 1.0  # listen this long before detecting anything
+FLOOR_WARMUP_SECONDS = 3.0  # listen this long before detecting anything
 
 log = logging.getLogger(__name__)
 
@@ -190,8 +190,9 @@ class SpeakerRecognizer:
     def __init__(self, enrollment_files, threshold=0.25):
         self.threshold = threshold
 
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
-
+        #self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.device = "cpu"   # the GPU is busy with OmniVoice's CUDA graphs
+        
         self.classifier = EncoderClassifier.from_hparams(
             source="speechbrain/spkrec-ecapa-voxceleb",
             run_opts={"device": self.device}
@@ -329,6 +330,10 @@ class UtteranceDetector:
         band, self._band_zi = sosfilt(self._band, b, zi=self._band_zi)
         db = float(20 * np.log10(np.sqrt(np.mean(band * band)) + 1e-10))
         self.level_db = db
+        self._dbg = getattr(self, "_dbg", 0) + 1
+        if self._dbg % 31 == 0:                      # about once per second
+            log.info("level %.1f dBFS | floor %s | warmup %d/%d", db, self.floor_db,
+                     len(self._floor_hist), self._blocks(FLOOR_WARMUP_SECONDS))
         if self.muted:
             self._segment = None
             self._preroll.clear()
@@ -338,11 +343,13 @@ class UtteranceDetector:
         
         if seg is None:
             self._preroll.append(b)
-            self._floor_hist.append(db)
+            if db > -150:                      # ignore exact-silence blocks (muted / lost packets)
+                self._floor_hist.append(db)
             if len(self._floor_hist) < self._blocks(FLOOR_WARMUP_SECONDS):
                 return
-            self.floor_db = float(np.percentile(self._floor_hist, 20))
+            self.floor_db = max(float(np.percentile(self._floor_hist, 20)), -100.0)
             if db > self.floor_db + START_MARGIN_DB:
+                ...                            # (rest unchanged)
                 self._segment = {"blocks": list(self._preroll), "levels": [db], "quiet": 0}
                 self._preroll.clear()
                 self._next_check = self._blocks(0.9)   # first check after 0.9 s
