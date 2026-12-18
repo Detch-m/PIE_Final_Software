@@ -127,165 +127,7 @@ Try OmniVoice without coding:
 
 - Or try it directly on [HuggingFace Space](https://huggingface.co/spaces/k2-fsa/OmniVoice)
 
-- Or run it in Google Colab: [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/k2-fsa/OmniVoice/blob/master/docs/OmniVoice.ipynb)
-
-> If you have trouble connecting to HuggingFace when downloading the pre-trained models, set `export HF_ENDPOINT="https://hf-mirror.com"` before running.
-
-For full usage, see the [Python API](#python-api) and [Command-Line Tools](#command-line-tools) sections below.
-
----
-
-## Python API
-
-OmniVoice supports three generation modes. All features in this section are also available via [command-line tools](#command-line-tools).
-
-### Voice Cloning
-
-Clone a voice from a short reference audio. Provide `ref_audio` and `ref_text`:
-
-```python
-from omnivoice import OmniVoice
-import soundfile as sf
-import torch
-
-model = OmniVoice.from_pretrained(
-    "k2-fsa/OmniVoice",
-    device_map="cuda:0",
-    dtype=torch.float16
-)
-# Apple Silicon users: use device_map="mps" instead
-# Intel Arc GPU users: use device_map="xpu" instead
-
-audio = model.generate(
-    text="Hello, this is a test of zero-shot voice cloning.",
-    ref_audio="ref.wav",
-    ref_text="Transcription of the reference audio.",
-) # audio is a list of `np.ndarray` with shape (T,) at 24 kHz.
-
-# If you don't want to input `ref_text` manually, you can directly omit the `ref_text`.
-# The model will use Whisper ASR to auto-transcribe it. To use a local copy (or
-# a different Whisper model), pass `asr_model_name="..."` to `from_pretrained`.
-# To control which device Whisper is loaded on (e.g. another GPU in multi-GPU
-# setups, or the CPU), pass `asr_device="cuda:1"` (or `"cpu"`).
-
-sf.write("out.wav", audio[0], 24000)
-```
-
-#### Reusing a cloned voice across sessions
-
-Encode the reference audio once, save the resulting prompt, and skip the
-audio loading / auto-transcription steps in later sessions:
-
-```python
-prompt = model.create_voice_clone_promptcussion--communication) | [Citation](#citation)
-
-## Key Features
-
-- **600+ Languages Supported**: The broadest language coverage among zero-shot TTS models ([full list](docs/languages.md)).
-- **Voice Cloning**: State-of-the-art voice cloning quality.
-- **Voice Design**: Control voices via assigned speaker attributes (gender, age, pitch, dialect/accent, whisper, etc.).
-- **Fine-grained Control**: Non-verbal symbols (e.g., `[laughter]`) and pronunciation correction via pinyin or phonemes.
-- **Fast Inference**: RTF as low as 0.025 (40x faster than real-time).
-- **Diffusion Language Model-style Architecture**: A clean, streamlined, and scalable design that delivers both quality and speed.
-
----
-
-## Installation
-
-Choose **one** of the following methods: **pip** or **uv**.
-
-### pip
-
-> We recommend using a fresh virtual environment (e.g., `conda`, `venv`, etc.) to avoid conflicts.
-
-**Step 1**: Install PyTorch
-
-<details>
-<summary>NVIDIA GPU</summary>
-
-```bash
-# Install pytorch with your CUDA version, e.g.
-pip install torch==2.8.0+cu128 torchaudio==2.8.0+cu128 --extra-index-url https://download.pytorch.org/whl/cu128
-```
-> See [PyTorch official site](https://pytorch.org/get-started/locally/) for other versions installation.
-
-</details>
-
-<details>
-<summary>Apple Silicon</summary>
-
-```bash
-pip install torch==2.8.0 torchaudio==2.8.0
-```
-
-</details>
-
-<details>
-<summary>Intel Arc GPU (XPU)</summary>
-
-Intel Arc GPUs (Alchemist and Battlemage architectures) are supported via PyTorch's XPU backend.
-
-1. Install the [Intel GPU drivers](https://dgpu-docs.intel.com/driver/installation.html) for your OS.
-
-2. Install PyTorch with XPU support from Intel's wheel index:
-
-```bash
-pip install torch torchaudio --index-url https://pytorch-extension.intel.com/release-whl/stable/xpu/us/
-```
-
-> See [Intel's PyTorch XPU guide](https://intel.github.io/intel-extension-for-pytorch/xpu/latest/) for version-specific instructions.
-
-3. Verify the backend is working:
-
-```bash
-python -c "import torch; print(torch.xpu.is_available(), torch.xpu.device_count())"
-```
-
-**Notes**:
-- `flash_attn` is not available on XPU; the model automatically falls back to SDPA.
-- Training with packed sequences (`flex_attention`) has partial XPU support; single-GPU SDPA training should work.
-- Tested on Arc A310 (Alchemist, 4 GB) and Arc Pro B50 (Battlemage, 16 GB).
-
-</details>
-
-**Step 2**: Install OmniVoice (choose one)
-
-```bash
-# From PyPI (stable release)
-pip install omnivoice
-
-# From the latest source on GitHub (no need to clone)
-pip install git+https://github.com/k2-fsa/OmniVoice.git
-
-# For development (clone first, editable install)
-git clone https://github.com/k2-fsa/OmniVoice.git
-cd OmniVoice
-pip install -e .
-```
-
-### uv
-
-Clone the repository and sync dependencies:
-
-```bash
-git clone https://github.com/k2-fsa/OmniVoice.git
-cd OmniVoice
-uv sync
-```
-
-> **Tip**: Can use mirror with `uv sync --default-index "https://mirrors.aliyun.com/pypi/simple"`
-
----
-
-## Quick Start
-
-Try OmniVoice without coding:
-
-- Launch the local web UI: `omnivoice-demo --ip 0.0.0.0 --port 8001`
-
-- Or try it directly on [HuggingFace Space](https://huggingface.co/spaces/k2-fsa/OmniVoice)
-
-- Or run it in Google Colab: [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/k2-fsa/OmniVoice/blob/master/docs/OmniVoice.ipynb)
+- Or run it in Google Colab: [[https://colab.research.google.com/assets/colab-badge.svg]](https://colab.research.google.com/github/k2-fsa/OmniVoice/blob/master/docs/OmniVoice.ipynb)
 
 > If you have trouble connecting to HuggingFace when downloading the pre-trained models, set `export HF_ENDPOINT="https://hf-mirror.com"` before running.
 
@@ -403,6 +245,7 @@ audio = model.generate(
     # ... more options
 )
 ```
+
 See more detailed control in [docs/generation-parameters.md](docs/generation-parameters.md).
 
 ### Non-Verbal & Pronunciation Control
@@ -423,7 +266,7 @@ Supported tags: `[laughter]`, `[sigh]`, `[confirmation-en]`, `[question-en]`, `[
 audio = model.generate(text="这批货物打ZHE2出售后他严重SHE2本了，再也经不起ZHE1腾了。")
 ```
 
-**Pronunciation control (English)**: Use [CMU pronunciation dictionary](https://svn.code.sf.net/p/cmusphinx/code/trunk/cmudict/cmudict.0.7a)  (uppercase, in brackets) to override default English pronunciations.
+**Pronunciation control (English)**: Use [CMU pronunciation dictionary](https://svn.code.sf.net/p/cmusphinx/code/trunk/cmudict/cmudict.0.7a) (uppercase, in brackets) to override default English pronunciations.
 
 ```python
 audio = model.generate(text="He plays the [B EY1 S] guitar while catching a [B AE1 S] fish.")
@@ -470,7 +313,7 @@ omnivoice-infer --model k2-fsa/OmniVoice \
 # Auto Voice
 omnivoice-infer \
     --model k2-fsa/OmniVoice \
-    --text "This is a test for text to speech."\
+    --text "This is a test for text to speech." \
     --output hello.wav
 ```
 
@@ -486,9 +329,11 @@ omnivoice-infer-batch \
 ```
 
 The test list is a JSONL file where each line is a JSON object:
+
 ```json
 {"id": "sample_001", "text": "Hello world", "ref_audio": "/path/to/ref.wav", "ref_text": "Reference transcript", "instruct": "female, british accent", "language_id": "en", "duration": 10.0, "speed": 1.0}
 ```
+
 Only `id` and `text` are mandatory fields. `ref_audio` and `ref_text` are used in voice cloning mode. `instruct` is used in voice design mode. If no reference audio or instruct are provided, the model will generate text in a random voice.
 
 `language_id`, `duration`, and `speed` are optional. `duration` (in seconds) fixes the output length; `speed` controls the speaking rate. If `duration` and `speed` are both provided, `speed` will be ignored.
@@ -501,7 +346,7 @@ Inference can be accelerated ~2-2.9x losslessly with [FlashInfer](https://github
 
 ```bash
 pip install flashinfer-python==0.6.15.post1 "flashinfer-jit-cache==0.6.15.post1+cu128" \
-    --extra-index-url https://flashinfer.ai/whl/cu128/
+    --extra-index-url [https://flashinfer.ai/whl/cu128/](https://flashinfer.ai/whl/cu128/)
 ```
 
 **Usage** with the batch inference CLI:
@@ -568,7 +413,7 @@ You can also scan the QR code to join our wechat group or follow our wechat offi
 
 | Wechat Group | Wechat Official Account |
 | ------------ | ----------------------- |
-|![wechat](https://k2-fsa.org/zh-CN/assets/pic/wechat_group.jpg) |![wechat](https://k2-fsa.org/zh-CN/assets/pic/wechat_account.jpg) |
+| [https://k2-fsa.org/zh-CN/assets/pic/wechat_group.jpg] | [https://k2-fsa.org/zh-CN/assets/pic/wechat_account.jpg] |
 
 ---
 
@@ -595,6 +440,3 @@ Explore them in [Community Projects](docs/community-projects.md).
 ## Disclaimer
 
 Users are strictly prohibited from using this model for unauthorized voice cloning, voice impersonation, fraud, scams, or any other illegal or unethical activities. All users shall ensure full compliance with applicable local laws, regulations, and ethical standards. The developers assume no liability for any misuse of this model and advocate for responsible AI development and use, encouraging the community to uphold safety and ethical principles in AI research and applications.
-#   P I E _ F i n a l _ S o f t w a r e 
- 
- 
